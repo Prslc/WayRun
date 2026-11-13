@@ -6,9 +6,9 @@ pub const FOOTER_H: f32 = 28.0;
 pub const HAIRLINE_W: f32 = 1.0;
 pub const ACCENT_W: f32 = 3.0;
 pub const ACCENT_H: f32 = 28.0;
-/// The split view's preview column: one share of the card's content for every
-/// preview, so switching rows never changes the column's width.
-pub const PREVIEW_FRAC: f32 = 0.46;
+/// The split preview column takes this share of the card's content for every
+/// preview, so switching rows keeps its width; `preview_ratio` overrides it.
+pub const PREVIEW_FRAC: f32 = 0.56;
 pub const PREVIEW_MIN_W: f32 = 240.0;
 pub const PREVIEW_MAX_W: f32 = 560.0;
 pub const PREVIEW_GAP: f32 = 16.0;
@@ -87,6 +87,8 @@ pub struct Layout {
     pub align: Align,
     pub radius: f32,
     pub max_rows: usize,
+    /// The split preview column's share of the card's content width.
+    pub preview_ratio: f32,
     /// Hold the card at a full `max_rows` height in every state.
     pub fixed_height: bool,
     /// Whether the hint bar is drawn; hiding it gives its band back to the card.
@@ -104,6 +106,7 @@ impl Default for Layout {
             align: Align::Center,
             radius: 16.0,
             max_rows: 5,
+            preview_ratio: PREVIEW_FRAC,
             fixed_height: false,
             footer: true,
             offset_y: 0.0,
@@ -159,7 +162,7 @@ impl Layout {
     /// every preview, clamped so neither side collapses.
     pub fn preview_w(&self, surface: (u32, u32)) -> f32 {
         let (_, content) = self.row_band(surface);
-        (content * PREVIEW_FRAC)
+        (content * self.preview_ratio)
             .clamp(PREVIEW_MIN_W, PREVIEW_MAX_W)
             .min(content)
     }
@@ -548,6 +551,7 @@ mod tests {
         );
         assert_eq!(content, width + preview_w + PREVIEW_GAP);
         assert_eq!(left + width + PREVIEW_GAP, preview_left);
+        assert!(preview_w > width, "the preview column outweighs the list");
         assert_eq!(
             l.body_h(l.content_h(l.max_rows)),
             l.max_rows as f32 * ROW_H,
@@ -563,6 +567,18 @@ mod tests {
             None,
             "the blank band under a short split list does not hit a row"
         );
+    }
+
+    #[test]
+    fn a_configured_preview_ratio_moves_the_column() {
+        let l = Layout {
+            preview_ratio: 0.7,
+            ..Layout::default()
+        };
+        let surface = (1920, 1080);
+        let (_, content) = l.row_band(surface);
+        assert!((l.preview_w(surface) - content * 0.7).abs() < 0.001);
+        assert!(l.list_band(surface, true).1 < Layout::default().list_band(surface, true).1);
     }
 
     #[test]

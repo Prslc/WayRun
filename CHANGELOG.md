@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A split preview now always uses the full `max_rows` body height: a short
   result list leaves the band below its rows blank and the preview pane gets
   the whole body, instead of the card growing down to fit the pane.
+- The split preview column takes 56% of the card's content width (up from
+  46%), so the preview is wider than the result list and text wraps less.
+  `theme.toml`'s `[layout].preview_ratio` (0.3–0.7) sets the share.
 
 ### Fixed
 

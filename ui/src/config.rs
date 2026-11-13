@@ -315,6 +315,7 @@ struct LayoutFile {
     top_ratio: Option<f32>,
     align: Option<String>,
     max_rows: Option<usize>,
+    preview_ratio: Option<f32>,
     fixed_height: Option<bool>,
 }
 
@@ -332,6 +333,10 @@ struct MotionFile {
 
 /// A longer entrance is a stall, not an animation.
 const MAX_ENTRANCE_MS: u64 = 2_000;
+
+/// The preview column may neither crowd out the list nor collapse into a slit.
+const PREVIEW_RATIO_MIN: f32 = 0.3;
+const PREVIEW_RATIO_MAX: f32 = 0.7;
 
 #[derive(serde::Deserialize, Default)]
 struct PreviewFile {
@@ -388,6 +393,10 @@ impl AppearanceConfig {
             layout.align.as_deref().and_then(parse_align)
         );
         assign!(self.layout.max_rows, layout.max_rows.map(|v| v.clamp(1, 8)));
+        assign!(
+            self.layout.preview_ratio,
+            layout.preview_ratio.and_then(clamp_preview_ratio)
+        );
         assign!(self.layout.fixed_height, layout.fixed_height);
 
         assign!(self.reduced, motion.reduced);
@@ -419,6 +428,12 @@ fn positive(v: f32, max: f32) -> Option<f32> {
 
 fn clamp01(v: f32) -> Option<f32> {
     v.is_finite().then(|| v.clamp(0.0, 1.0))
+}
+
+/// A finite preview share clamped into the range the list and pane can share.
+fn clamp_preview_ratio(v: f32) -> Option<f32> {
+    v.is_finite()
+        .then(|| v.clamp(PREVIEW_RATIO_MIN, PREVIEW_RATIO_MAX))
 }
 
 #[cfg(test)]
@@ -511,6 +526,15 @@ mod tests {
         assert_eq!(config.layout.max_rows, 8);
         assert_eq!(config.layout.radius, 0.0);
         assert_eq!(config.surfaces.shared.hairline.unwrap().width, Some(16.0));
+    }
+
+    #[test]
+    fn the_preview_ratio_is_clamped_to_its_range() {
+        let ratio = |src: &str| parse(src).layout.preview_ratio;
+        assert_eq!(ratio("[layout]\npreview_ratio = 0.6"), 0.6);
+        assert_eq!(ratio("[layout]\npreview_ratio = 0.95"), PREVIEW_RATIO_MAX);
+        assert_eq!(ratio("[layout]\npreview_ratio = 0.1"), PREVIEW_RATIO_MIN);
+        assert_eq!(ratio(""), Layout::default().preview_ratio);
     }
 
     #[test]
