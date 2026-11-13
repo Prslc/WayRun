@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A split preview now always uses the full `max_rows` body height: a short
+  result list leaves the band below its rows blank and the preview pane gets
+  the whole body, instead of the card growing down to fit the pane.
+
 ### Fixed
 
 - A remembered default action is scoped to the plugin that produced the row,

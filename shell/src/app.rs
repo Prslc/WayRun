@@ -12,7 +12,7 @@ use std::env;
 use std::time::{Duration, Instant};
 
 use wayrun_core::wire::{Action, Preview, ResultItem, TextFormat};
-use wayrun_ui::geom::{Layout, PreviewKind};
+use wayrun_ui::geom::Layout;
 use wayrun_ui::present::{Presentation, RowMotion};
 use wayrun_ui::view::{Body, FieldView, FooterView, Frame, ListView, PanelView, PreviewView};
 
@@ -59,9 +59,9 @@ pub struct State {
     /// The bottom edge of the card drawn last. A settle repaint covers only the
     /// card, so a shrink must restore the dim over the old edge too.
     pub last_card_bottom: f32,
-    /// What preview the last frame drew, so a kind change can retarget the
-    /// height spring when the list is short.
-    preview_drawn: Option<PreviewKind>,
+    /// Whether the last frame drew the split view, so entering or leaving it
+    /// can retarget the height spring.
+    split_drawn: bool,
     /// `WAYRUN_TIMING=1`: the per-frame draw marks and the frame-pacing logs.
     pub timing: bool,
     /// What the pointer is over, if anything.
@@ -103,7 +103,7 @@ impl State {
             scale: 1,
             fractional: None,
             last_card_bottom: 0.0,
-            preview_drawn: None,
+            split_drawn: false,
             timing,
             hovered: None,
             pointer: None,
@@ -122,31 +122,24 @@ impl State {
         self.presentation.appearance.layout
     }
 
-    /// The selected row's preview kind when the list owns the card, else none.
-    pub fn preview_kind(&self) -> Option<PreviewKind> {
-        if self.menu.is_some() || !self.presentation.appearance.preview {
-            return None;
-        }
-        match self.rows.get(self.cursor.selected)?.preview.as_ref()? {
-            Preview::Image { .. } => Some(PreviewKind::Image),
-            Preview::Text { .. } => Some(PreviewKind::Text),
-        }
-    }
-
+    /// Whether the list owns the card and the selected row carries a preview.
     pub fn split(&self) -> bool {
-        self.preview_kind().is_some()
+        if self.menu.is_some() || !self.presentation.appearance.preview {
+            return false;
+        }
+        self.selected_preview().is_some()
     }
 
     fn selected_preview(&self) -> Option<&Preview> {
         self.rows.get(self.cursor.selected)?.preview.as_ref()
     }
 
-    /// A short list gains height when the preview appears or changes kind, so
-    /// the spring is retargeted then.
+    /// The split body is always the full window, so only entering or leaving it
+    /// changes the card height.
     pub fn sync_split_height(&mut self, now: Instant) {
-        let kind = self.preview_kind();
-        if kind != self.preview_drawn {
-            self.preview_drawn = kind;
+        let split = self.split();
+        if split != self.split_drawn {
+            self.split_drawn = split;
             self.retarget_height(now);
         }
     }
@@ -163,9 +156,8 @@ impl State {
         self.fractional.is_some()
     }
 
-    /// The card's resting height (panel when open, the field alone while the
-    /// query is untouched, else the list; a full `max_rows` height when fixed,
-    /// except for the pristine card). The footer, blur region and reflow read it.
+    /// The card's resting height: panel, pristine field, or the full `max_rows`
+    /// window for a split or fixed card. The footer, blur and reflow read it.
     pub fn content_height(&self) -> f32 {
         let layout = self.layout();
         let pristine = self.rows.is_empty() && self.query.is_empty();
@@ -175,10 +167,8 @@ impl State {
         match &self.menu {
             Some(menu) => layout.panel_h(menu.actions().len()),
             None if pristine => layout.empty_h(),
-            None => match self.preview_kind() {
-                Some(kind) => layout.content_h_for(layout.split_h(self.rows.len(), kind)),
-                None => layout.content_h(self.rows.len()),
-            },
+            None if self.split() => layout.content_h(layout.max_rows),
+            None => layout.content_h(self.rows.len()),
         }
     }
 
@@ -302,7 +292,7 @@ impl State {
         self.submit_held = None;
         self.presentation.begin_show(now);
         self.presentation.snap_to(self.content_height(), now);
-        self.preview_drawn = None;
+        self.split_drawn = false;
         self.contain();
         self.caret_visible = true;
         self.caret_at = now;
@@ -321,7 +311,7 @@ impl State {
         // A show starts from an empty list: an empty query fetches nothing.
         self.rows = Vec::new();
         self.row_motion.clear();
-        self.preview_drawn = None;
+        self.split_drawn = false;
     }
 
     /// Keep the selection inside the `max_rows` window, minimally.
@@ -436,11 +426,12 @@ mod tests {
         state.apply_results(vec![picture, item("plain", None, None, None)], now);
 
         assert!(state.split());
-        let kind = state.preview_kind().unwrap();
-        let split_height = state
-            .layout()
-            .content_h_for(state.layout().split_h(state.rows.len(), kind));
+        let split_height = state.layout().content_h(state.layout().max_rows);
         assert_eq!(state.content_height(), split_height);
+        assert!(
+            split_height > state.layout().content_h(2),
+            "a short split uses the full window"
+        );
         {
             let frame = state.frame(now);
             match &frame.body {
@@ -455,9 +446,14 @@ mod tests {
             }
         }
 
+        state.sync_split_height(now);
+        assert_eq!(state.presentation.card_target, split_height);
+
         state.cursor.selected = 1;
         assert!(!state.split());
+        state.sync_split_height(now);
         assert_eq!(state.content_height(), state.layout().content_h(2));
+        assert_eq!(state.presentation.card_target, state.layout().content_h(2));
     }
 
     #[test]
@@ -474,7 +470,7 @@ mod tests {
         });
         state.apply_results(vec![row], now);
 
-        assert_eq!(state.preview_kind(), Some(PreviewKind::Text));
+        assert!(state.split());
         match &state.frame(now).body {
             Body::List(list) => match &list.preview {
                 Some(PreviewView::Text { text }) => {
@@ -486,9 +482,7 @@ mod tests {
         }
         assert_eq!(
             state.content_height(),
-            state
-                .layout()
-                .content_h_for(state.layout().split_h(1, PreviewKind::Text))
+            state.layout().content_h(state.layout().max_rows)
         );
     }
 
@@ -506,7 +500,7 @@ mod tests {
         });
         state.apply_results(vec![row], now);
 
-        assert_eq!(state.preview_kind(), Some(PreviewKind::Text));
+        assert!(state.split());
         match &state.frame(now).body {
             Body::List(list) => match &list.preview {
                 Some(PreviewView::Markdown { text }) => assert_eq!(*text, "# title"),
@@ -516,9 +510,7 @@ mod tests {
         }
         assert_eq!(
             state.content_height(),
-            state
-                .layout()
-                .content_h_for(state.layout().split_h(1, PreviewKind::Text))
+            state.layout().content_h(state.layout().max_rows)
         );
     }
 
@@ -536,7 +528,6 @@ mod tests {
         });
         state.apply_results(vec![row], now);
 
-        assert_eq!(state.preview_kind(), None);
         assert!(!state.split());
         assert_eq!(state.content_height(), state.layout().content_h(1));
     }

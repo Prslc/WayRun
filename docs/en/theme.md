@@ -226,7 +226,7 @@ The `[layout]` table sets the card geometry.
 | `top_ratio` | float | `0.20` | 0–1 | Card top as a fraction of the output height. |
 | `align` | string | `center` | `left`/`center`/`right` | Horizontal anchor on the output. |
 | `max_rows` | int | `5` | 1–8 | Visible result rows. |
-| `fixed_height` | bool | `false` | — | Hold the card at one height once there is a query or results: a full `max_rows` window (448 logical pixels at the defaults). Results, split previews and the action panel no longer resize it; shorter content leaves the space below the rows blank. An untouched field with no results stays the compact search-only card; a query expands it. |
+| `fixed_height` | bool | `false` | — | Hold the card at one height once there is a query or results: a full `max_rows` window (448 logical pixels at the defaults). Results and the action panel no longer resize it; shorter content leaves the space below the rows blank. An untouched field with no results stays the compact search-only card; a query expands it. |
 
 An unknown `align` keeps the default.
 

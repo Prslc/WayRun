@@ -178,7 +178,7 @@ KWin 实现了 `ext-background-effect-v1`。打开 Blur 桌面效果后，Plasma
 | `top_ratio` | float | `0.20` | 0–1 | 卡片顶部位置，占输出高度的比例。 |
 | `align` | string | `center` | `left`/`center`/`right` | 在输出上的水平锚点。 |
 | `max_rows` | int | `5` | 1–8 | 可见结果行数。 |
-| `fixed_height` | bool | `false` | — | 有查询或结果后，卡片始终使用 `max_rows` 行高（默认 448）。结果、分栏预览和动作面板都不再改变高度；内容较少时行下方留白。未输入且无结果时仍只显示搜索框；一旦输入或有结果就展开。 |
+| `fixed_height` | bool | `false` | — | 有查询或结果后，卡片始终使用 `max_rows` 行高（默认 448）。结果和动作面板都不再改变高度；内容较少时行下方留白。未输入且无结果时仍只显示搜索框；一旦输入或有结果就展开。 |
 
 未知的 `align` 保留默认值。
 

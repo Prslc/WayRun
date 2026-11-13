@@ -157,8 +157,7 @@ mod tests {
                 text: "# Title\n\n**bold** and `code`\n\n- one\n- two",
             }),
         });
-        let kind = crate::geom::PreviewKind::Text;
-        frame.card_h = frame.layout.content_h_for(frame.layout.split_h(1, kind));
+        frame.card_h = frame.layout.content_h(frame.layout.max_rows);
         frame.content_h = frame.card_h;
 
         let pixmap = render(&frame);
