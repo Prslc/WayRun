@@ -101,6 +101,12 @@ pub enum Body<'a> {
     Panel(PanelView<'a>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendIssue {
+    SearchTimeout,
+    QueueFull,
+}
+
 /// The footer's content and the hints its state selects.
 #[derive(Default)]
 pub struct FooterView<'a> {
@@ -112,6 +118,7 @@ pub struct FooterView<'a> {
     pub searching: bool,
     /// A search has been in flight past the delay; the footer says so.
     pub loading: bool,
+    pub backend_issue: Option<BackendIssue>,
     pub has_actions: bool,
     pub can_default: bool,
     pub saving_default: bool,

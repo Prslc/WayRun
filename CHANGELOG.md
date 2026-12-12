@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Searches time out after six seconds and discard held Enter presses. A
+  stalled core can no longer build up an unlimited queue of shell requests.
+  Expired commands and default changes still in the queue are discarded.
 - State database upgrades preserve compatible launch counts and default
   actions. WayRun leaves databases from newer versions intact.
 - The action panel ignores attempts to run stale actions while a search is

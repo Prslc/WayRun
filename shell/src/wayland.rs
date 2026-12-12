@@ -36,7 +36,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use crate::app::{self, State as Launcher};
-use crate::session::backend::{BackendClient, BackendEvent, RequestPoll};
+use crate::session::backend::{BackendClient, BackendEvent, REQUEST_TIMEOUT, RequestPoll};
 use crate::session::ipc;
 use crate::wayland::ime::{Pending, TextInputState};
 use wayrun_ui::config::AppearanceConfig;
@@ -322,12 +322,14 @@ impl Shell {
                 final_payload,
             } => {
                 if self.layer.is_some() {
+                    let now = Instant::now();
+                    self.poll_search(now);
                     self.handle_input(
                         app::Input::Results {
                             payload,
                             final_payload,
                         },
-                        Instant::now(),
+                        now,
                     );
                 }
                 return;
@@ -337,7 +339,7 @@ impl Shell {
                 self.redraw();
             }
             BackendEvent::Reply { id, error } => {
-                if self.backend.accept_reply(id, error) {
+                if self.backend.accept_reply(id, error, Instant::now()) {
                     self.finish_default(id, error.is_none());
                 }
                 return;
@@ -482,15 +484,32 @@ impl Shell {
         TimeoutAction::ToDuration(Duration::from_millis(app::CARET_BLINK_MS))
     }
 
+    fn poll_search(&mut self, now: Instant) -> Option<Duration> {
+        let wait = self.app.poll_search(now, REQUEST_TIMEOUT)?;
+        if wait.is_zero() {
+            self.backend.search("", now);
+            self.icons.discard_queued();
+            self.needs_full = true;
+            self.redraw();
+            return None;
+        }
+        Some(wait)
+    }
+
     /// A dismissed one-shot shell still pumps replies until its last request settles.
     pub fn dispatch_wait(&mut self) -> ControlFlow<(), Option<Duration>> {
         let now = Instant::now();
+        let search_wait = self.poll_search(now);
         loop {
             match self.backend.poll_requests(now) {
                 RequestPoll::Expired(id) => self.finish_default(id, false),
-                RequestPoll::Wait(wait) => return ControlFlow::Continue(Some(wait)),
+                RequestPoll::Wait(wait) => {
+                    return ControlFlow::Continue(Some(
+                        search_wait.map_or(wait, |search| search.min(wait)),
+                    ));
+                }
                 RequestPoll::Idle if self.exit => return ControlFlow::Break(()),
-                RequestPoll::Idle => return ControlFlow::Continue(None),
+                RequestPoll::Idle => return ControlFlow::Continue(search_wait),
             }
         }
     }

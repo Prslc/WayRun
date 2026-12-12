@@ -6,7 +6,7 @@ use rust_i18n::t;
 use crate::geom;
 use crate::text::Shaped;
 use crate::theme::tint;
-use crate::view::Frame;
+use crate::view::{BackendIssue, Frame};
 
 use crate::geom::Rect;
 
@@ -204,10 +204,15 @@ pub(super) fn draw_footer(ctx: &mut DrawCtx) {
         footer.has_actions,
         footer.can_default,
         footer.is_default,
-        footer.searching,
+        footer.searching || footer.backend_issue.is_some(),
     );
 
-    let count = if footer.saving_default {
+    let count = if let Some(issue) = footer.backend_issue {
+        match issue {
+            BackendIssue::SearchTimeout => t!("footer.search_timeout").to_string(),
+            BackendIssue::QueueFull => t!("footer.backend_busy").to_string(),
+        }
+    } else if footer.saving_default {
         t!("footer.saving_default").to_string()
     } else if footer.default_unconfirmed {
         t!("footer.default_unconfirmed").to_string()

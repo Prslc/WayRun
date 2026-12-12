@@ -447,6 +447,57 @@ mod tests {
     }
 
     #[test]
+    fn only_the_latest_edit_times_out_and_a_late_final_cannot_launch() {
+        use wayrun_ui::view::BackendIssue;
+
+        let mut state = state();
+        let now = Instant::now();
+        let timeout = Duration::from_secs(6);
+        state.query = "a".into();
+        state.query_sent(QueryChange::Edit, 1, now);
+        state.query.push('b');
+        let edit = now + Duration::from_secs(1);
+        state.query_sent(QueryChange::Edit, 2, edit);
+        assert_eq!(
+            state.poll_search(now + timeout, timeout),
+            Some(Duration::from_secs(1))
+        );
+        let payload = SearchResults {
+            search_id: 2,
+            items: vec![item("partial", None, Some(run("example")), None)],
+        };
+        state.receive_results(payload.clone(), false, edit);
+        assert!(state.submit_row().is_none());
+        let deadline = edit + timeout;
+        assert_eq!(state.poll_search(deadline, timeout), Some(Duration::ZERO));
+        assert!(state.rows.is_empty());
+        assert_eq!(
+            state.frame(deadline).footer.backend_issue,
+            Some(BackendIssue::SearchTimeout)
+        );
+        assert_eq!(state.poll_search(deadline, timeout), None);
+        for final_payload in [false, true] {
+            assert_eq!(
+                state.receive_results(payload.clone(), final_payload, deadline),
+                ResultUpdate::Ignored
+            );
+        }
+        state.query_sent(QueryChange::Edit, 3, deadline);
+        assert_eq!(state.frame(deadline).footer.backend_issue, None);
+        assert_eq!(
+            state.receive_results(
+                SearchResults {
+                    search_id: 3,
+                    ..payload
+                },
+                true,
+                deadline
+            ),
+            ResultUpdate::Applied
+        );
+    }
+
+    #[test]
     fn an_unsent_query_discards_partial_rows_and_held_enter() {
         let mut state = state();
         let now = Instant::now();

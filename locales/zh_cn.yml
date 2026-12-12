@@ -61,6 +61,8 @@ footer.default_unconfirmed: 默认动作未确认
 footer.back: 返回
 footer.no_results: 无匹配结果
 footer.searching: 搜索中…
+footer.search_timeout: 搜索超时
+footer.backend_busy: 后端繁忙，请重试
 footer.count_action_one: 1 个动作
 footer.count_action_many: "%{count} 个动作"
 footer.count_result_one: 1 条结果

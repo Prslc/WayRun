@@ -26,19 +26,22 @@ impl Shell {
                 return;
             }
             Effect::Copy { text, cut } => {
-                if self.backend.command(&Action::Copy { text }, now) && cut {
+                let accepted = self.backend.command(&Action::Copy { text }, None, now);
+                self.app.queue_busy(!accepted);
+                if accepted && cut {
                     self.handle_input(Input::CutAccepted, now);
+                    return;
                 }
-                return;
             }
             Effect::Launch(launch) => {
-                if let Some(target) = &launch.record {
-                    self.backend.record(target);
-                }
-                if self.backend.command(&launch.effective, now) {
+                if self
+                    .backend
+                    .command(&launch.effective, launch.record.as_ref(), now)
+                {
                     self.dismiss(now);
                     return;
                 }
+                self.app.queue_busy(true);
             }
             Effect::Dismiss => {
                 self.dismiss(now);
@@ -46,6 +49,7 @@ impl Shell {
             }
             Effect::SaveDefault { scope, action_id } => {
                 let request = self.backend.set_default(&scope, action_id.as_deref(), now);
+                self.app.queue_busy(false);
                 self.app.default_sent(request);
             }
             Effect::ResultsApplied => self.warm_results(),
@@ -55,8 +59,11 @@ impl Shell {
 
     fn send_query(&mut self, change: app::QueryChange, now: Instant) {
         self.icons.discard_queued();
-        let Some(search_id) = self.backend.search(&self.app.query) else {
+        let Some(search_id) = self.backend.search(&self.app.query, now) else {
             self.app.clear_search(now);
+            self.app.queue_busy(true);
+            self.backend.search("", now);
+            self.needs_full = true;
             self.redraw();
             return;
         };

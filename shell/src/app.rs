@@ -17,7 +17,8 @@ use wayrun_ui::geom::{Layout, Rect};
 use wayrun_ui::icons::IconClip;
 use wayrun_ui::present::{Presentation, RowMotion};
 use wayrun_ui::view::{
-    Body, FieldView, FooterView, Frame, ListView, PanelView, PreviewView, RowView, RowWindow,
+    BackendIssue, Body, FieldView, FooterView, Frame, ListView, PanelView, PreviewView, RowView,
+    RowWindow,
 };
 
 use self::menu::PanelKey;
@@ -54,6 +55,7 @@ pub enum QueryUpdate {
 
 struct PendingSearch {
     id: u64,
+    submitted: Instant,
     /// Text at the time Enter was pressed, in case an edit precedes dispatch.
     held_query: Option<String>,
     /// Keystrokes inside one wait share the footer's loading clock.
@@ -117,6 +119,7 @@ pub struct State {
     pub caret_visible: bool,
     pub caret_at: Instant,
     search: Option<PendingSearch>,
+    backend_issue: Option<BackendIssue>,
 }
 
 pub fn icon_clip(shape: Option<IconShape>) -> IconClip {
@@ -157,6 +160,7 @@ impl State {
             caret_visible: true,
             caret_at: now,
             search: None,
+            backend_issue: None,
         }
     }
 
@@ -217,12 +221,14 @@ impl State {
 
     /// A cancelled or unsent query has no reply to wait for.
     pub fn clear_search(&mut self, now: Instant) {
+        self.backend_issue = None;
         self.default_write = DefaultWrite::Idle;
         self.cancel_panel_resume();
         self.apply_results(Vec::new(), now);
     }
 
     pub fn query_sent(&mut self, change: QueryChange, id: u64, now: Instant) -> QueryUpdate {
+        self.backend_issue = None;
         if self.query.is_empty() {
             self.clear_search(now);
             return QueryUpdate::Cleared;
@@ -245,6 +251,7 @@ impl State {
         let started = self.search_started();
         self.search = Some(PendingSearch {
             id,
+            submitted: now,
             held_query: None,
             started: started.unwrap_or(now),
         });
@@ -253,6 +260,25 @@ impl State {
 
     pub fn search_started(&self) -> Option<Instant> {
         self.search.as_ref().map(|search| search.started)
+    }
+
+    pub fn queue_busy(&mut self, busy: bool) {
+        if busy {
+            self.backend_issue = Some(BackendIssue::QueueFull);
+        } else if self.backend_issue == Some(BackendIssue::QueueFull) {
+            self.backend_issue = None;
+        }
+    }
+
+    /// Zero reports a newly expired search so the shell can cancel it once.
+    pub fn poll_search(&mut self, now: Instant, timeout: Duration) -> Option<Duration> {
+        let deadline = self.search.as_ref()?.submitted + timeout;
+        if deadline <= now {
+            self.clear_search(now);
+            self.backend_issue = Some(BackendIssue::SearchTimeout);
+            return Some(Duration::ZERO);
+        }
+        Some(deadline - now)
     }
 
     pub fn card_height(&self) -> f32 {
@@ -328,6 +354,7 @@ impl State {
             panel,
             searching: self.search.is_some(),
             loading,
+            backend_issue: self.backend_issue,
             has_actions: selected_row.is_some_and(|row| !row.actions.is_empty()),
             can_default: self.selected_default().is_some(),
             saving_default: self.saving_default(),
@@ -366,6 +393,7 @@ impl State {
     }
 
     pub fn shown(&mut self, now: Instant) {
+        self.backend_issue = None;
         self.default_write = DefaultWrite::Idle;
         self.query.clear();
         self.caret = 0;
@@ -385,6 +413,7 @@ impl State {
     }
 
     pub fn hidden(&mut self) {
+        self.backend_issue = None;
         self.wheel_accum = 0.0;
         self.pointer_left();
         self.default_write = DefaultWrite::Idle;

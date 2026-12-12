@@ -36,6 +36,17 @@ For a `command` with an `id`, the core replies with that ID after the handler
 returns. A detached launch confirms handoff to the system helper. The launched
 application can still fail later. A plugin action waits for the host's reply.
 
+The shell waits up to six seconds for the final result of each search.
+Editing the query restarts this deadline. Partial results keep the original
+deadline. On timeout the shell cancels the search, clears partial rows and
+discards any held Enter press. Late results are ignored.
+
+The shell queues up to 32 outgoing batches and reserves an extra slot for
+cancellation or dismissal. Up to 32 commands and default changes can await
+replies at once. A launch and its usage record enter the queue together.
+When the queue is full the launcher stays open and reports that it is busy.
+The writer skips expired batches before sending them.
+
 The launcher hides as soon as a launch is queued. A non-resident launcher
 keeps processing replies for up to six seconds from each command's submission.
 If the reply is lost, the outcome is unknown and the launcher skips retries

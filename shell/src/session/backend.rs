@@ -1,9 +1,14 @@
+mod outbox;
+
+pub use outbox::Requests;
+use outbox::{Message, Outbox};
+
 use std::collections::VecDeque;
 use std::env;
 use std::io::{self, BufRead, BufReader, Write};
 use std::mem;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,7 +36,7 @@ pub enum BackendEvent {
 }
 
 const EVENT_CAPACITY: usize = 8;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub fn event_channel() -> (SyncSender<QueuedEvent>, Channel<QueuedEvent>) {
     channel::sync_channel(EVENT_CAPACITY)
@@ -108,8 +113,7 @@ impl<T> Queued<T> {
 
 /// A resident shell keeps the same search sequence across shows.
 pub struct BackendClient {
-    outbox: mpsc::Sender<Queued<String>>,
-    pending_search: Option<Pending<(), String>>,
+    outbox: Outbox,
     next_search_id: u64,
     next_request_id: u64,
     pending: VecDeque<PendingRequest>,
@@ -129,21 +133,18 @@ pub enum RequestPoll {
     Expired(u64),
 }
 
-pub struct Requests(mpsc::Receiver<Queued<String>>);
-
 pub fn prepare() -> (BackendClient, Requests) {
-    let (outbox, requests) = mpsc::channel();
+    let (outbox, requests) = outbox::channel();
     let mut client = BackendClient {
         outbox,
-        pending_search: None,
         next_search_id: 1,
         next_request_id: 1,
         pending: VecDeque::new(),
         dismiss_pending: false,
     };
     // Queue the warmup first so a real query can supersede it as soon as the core starts.
-    client.search("a");
-    (client, Requests(requests))
+    client.search("a", Instant::now());
+    (client, requests)
 }
 
 fn encode(method: &'static str, params: impl serde::Serialize) -> Option<String> {
@@ -157,42 +158,45 @@ fn encode(method: &'static str, params: impl serde::Serialize) -> Option<String>
 }
 
 impl BackendClient {
-    fn enqueue(&self, method: &str, request: Queued<String>) -> bool {
-        if self.outbox.send(request).is_err() {
-            eprintln!("wayrun: cannot queue {method}: the core writer stopped");
+    fn enqueue(&self, method: &str, message: Message) -> bool {
+        if let Err(reason) = self.outbox.send(message) {
+            eprintln!("wayrun: cannot queue {method}: {reason}");
             return false;
         }
         true
     }
 
-    fn notify(&mut self, method: &'static str, params: impl serde::Serialize) -> bool {
-        self.pending_search = None;
-        encode(method, params).is_some_and(|line| self.enqueue(method, Queued::Ordered(line)))
-    }
-
-    pub fn search(&mut self, text: &str) -> Option<u64> {
+    pub fn search(&mut self, text: &str, now: Instant) -> Option<u64> {
         let search_id = self.next_search_id;
         self.next_search_id = search_id.wrapping_add(1);
         let query = SearchQuery {
             text,
             search_id: Some(search_id),
         };
-        if text.is_empty() {
-            return self.notify("search", query).then_some(search_id);
-        }
         let line = encode("search", query)?;
-        let request = Queued::latest(&mut self.pending_search, (), line);
-        request
-            .is_none_or(|request| self.enqueue("search", request))
-            .then_some(search_id)
+        let message = if text.is_empty() {
+            Message::Cancel(line)
+        } else {
+            Message::Search {
+                line,
+                deadline: now + REQUEST_TIMEOUT,
+            }
+        };
+        self.enqueue("search", message).then_some(search_id)
+    }
+
+    fn send_dismiss(&self) {
+        if let Some(line) = encode("dismiss", ()) {
+            self.enqueue("dismiss", Message::Dismiss(line));
+        }
     }
 
     pub fn dismiss(&mut self) {
         if self.pending.is_empty() {
-            self.notify("dismiss", ());
+            self.send_dismiss();
         } else {
             // Cancel the search without reaping a host about to run a command.
-            self.search("");
+            self.search("", Instant::now());
             self.dismiss_pending = true;
         }
     }
@@ -201,12 +205,8 @@ impl BackendClient {
         self.dismiss_pending = false;
     }
 
-    pub fn record(&mut self, command: &Action) {
-        self.notify("record", RecordParams { on_click: command });
-    }
-
-    pub fn command(&mut self, action: &Action, now: Instant) -> bool {
-        self.request("command", action, now).is_some()
+    pub fn command(&mut self, action: &Action, record: Option<&Action>, now: Instant) -> bool {
+        self.request("command", action, record, now).is_some()
     }
 
     pub fn set_default(
@@ -215,16 +215,20 @@ impl BackendClient {
         action_id: Option<&str>,
         now: Instant,
     ) -> Option<u64> {
-        self.request("default", DefaultParams { scope, action_id }, now)
+        self.request("default", DefaultParams { scope, action_id }, None, now)
     }
 
     fn request(
         &mut self,
         method: &'static str,
         params: impl serde::Serialize,
+        record: Option<&Action>,
         now: Instant,
     ) -> Option<u64> {
-        self.pending_search = None;
+        if self.pending.len() >= outbox::CAPACITY {
+            eprintln!("wayrun: cannot queue {method}: too many pending replies");
+            return None;
+        }
         let id = self.next_request_id;
         let request = RpcNotification::new(method, params).with_id(id);
         let line = match serde_json::to_string(&request) {
@@ -234,20 +238,33 @@ impl BackendClient {
                 return None;
             }
         };
-        if !self.enqueue(method, Queued::Ordered(line)) {
+        // Admit the usage record and its command together, in wire order.
+        let line = if let Some(on_click) = record {
+            let record = encode("record", RecordParams { on_click })?;
+            format!("{record}\n{line}")
+        } else {
+            line
+        };
+        let deadline = now + REQUEST_TIMEOUT;
+        if !self.enqueue(method, Message::Request { line, id, deadline }) {
             return None;
         }
         self.next_request_id = id.wrapping_add(1);
         self.pending.push_back(PendingRequest {
             id,
             method,
-            deadline: now + REQUEST_TIMEOUT,
+            deadline,
         });
         Some(id)
     }
 
-    pub fn accept_reply(&mut self, id: u64, error: Option<i64>) -> bool {
-        let Some(index) = self.pending.iter().position(|request| request.id == id) else {
+    pub fn accept_reply(&mut self, id: u64, error: Option<i64>, now: Instant) -> bool {
+        // A late reply can run before dispatch_wait polls the deadline.
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|request| request.id == id && now < request.deadline)
+        else {
             return false;
         };
         let request = self.pending.remove(index).unwrap();
@@ -267,14 +284,19 @@ impl BackendClient {
                 return RequestPoll::Wait(request.deadline - now);
             }
             let request = self.pending.pop_front().unwrap();
+            let outcome = if self.outbox.cancel_request(request.id) {
+                "cancelled before sending"
+            } else {
+                "outcome unknown"
+            };
             eprintln!(
-                "wayrun: {} {} timed out, outcome unknown",
+                "wayrun: {} {} timed out, {outcome}",
                 request.method, request.id
             );
             return RequestPoll::Expired(request.id);
         }
         if mem::take(&mut self.dismiss_pending) {
-            self.notify("dismiss", ());
+            self.send_dismiss();
         }
         RequestPoll::Idle
     }
@@ -348,9 +370,11 @@ fn write_requests(stdin: impl Write, requests: Requests, tx: SyncSender<QueuedEv
     }
 }
 
-fn drain(mut stdin: impl Write, Requests(receiver): Requests) -> io::Result<()> {
-    for request in receiver {
-        let line = request.into_inner();
+fn drain(mut stdin: impl Write, requests: Requests) -> io::Result<()> {
+    while let Some(request) = requests.recv() {
+        let Some(line) = request.into_line(Instant::now()) else {
+            continue;
+        };
         stdin.write_all(line.as_bytes())?;
         stdin.write_all(b"\n")?;
         stdin.flush()?;
@@ -415,19 +439,92 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
 
-    fn message(request: Queued<String>) -> Value {
-        serde_json::from_str(&request.into_inner()).unwrap()
+    fn message(request: Message) -> Value {
+        serde_json::from_str(&request.into_line(Instant::now()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_full_queue_keeps_control_traffic_and_rejects_the_whole_launch() {
+        let (mut client, requests) = prepare();
+        let now = Instant::now();
+        let action = Action::Run {
+            cmd: "example".into(),
+        };
+        for _ in 1..outbox::CAPACITY {
+            assert!(client.command(&action, None, now));
+        }
+        assert!(!client.command(&action, Some(&action), now));
+        assert!(client.search("overflow", now).is_none());
+        for _ in 0..100 {
+            assert!(client.search("", now).is_some());
+        }
+        let lines: Vec<_> = requests.try_iter().map(message).collect();
+        assert_eq!(lines.len(), outbox::CAPACITY + 1);
+        assert_eq!(lines.last().unwrap()["params"]["text"], "");
+        assert!(
+            lines[1..outbox::CAPACITY]
+                .iter()
+                .all(|line| line["method"] == "command")
+        );
+        assert_eq!(client.pending.len(), outbox::CAPACITY - 1);
+        assert!(client.command(&action, None, now));
+        assert!(!client.command(&action, None, now));
+        assert!(client.accept_reply(1, None, now));
+        assert!(client.set_default("files", None, now).is_some());
+    }
+
+    #[test]
+    fn dismissal_reaches_a_saturated_writer_after_the_last_search() {
+        let (mut client, requests) = prepare();
+        let now = Instant::now();
+        for _ in 0..outbox::CAPACITY / 2 {
+            client.search("query", now).unwrap();
+            client.search("", now).unwrap();
+        }
+        for _ in 0..100 {
+            client.dismiss();
+        }
+        let messages: Vec<_> = requests.try_iter().map(message).collect();
+        assert_eq!(messages.len(), outbox::CAPACITY);
+        assert_eq!(messages.last().unwrap()["method"], "dismiss");
+    }
+
+    #[test]
+    fn writer_skips_expired_work_even_before_the_event_loop_polls() {
+        let (mut client, requests) = prepare();
+        let now = Instant::now();
+        let old = now - REQUEST_TIMEOUT;
+        let action = Action::Run {
+            cmd: "example".into(),
+        };
+        client.search("old", old).unwrap();
+        assert!(client.command(&action, Some(&action), old));
+        client.set_default("files", None, old).unwrap();
+        client.search("", now).unwrap();
+        client.search("fresh", now).unwrap();
+        drop(client);
+        let mut output = Vec::new();
+        drain(&mut output, requests).unwrap();
+        let lines: Vec<Value> = output
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["params"]["text"], "");
+        assert_eq!(lines[1]["params"]["text"], "fresh");
     }
 
     #[test]
     fn default_writes_share_command_ids_and_expire_without_replay() {
-        let (mut client, Requests(requests)) = prepare();
+        let (mut client, requests) = prepare();
         let now = Instant::now();
         let action = Action::Copy {
             text: "test".into(),
         };
-        assert!(client.command(&action, now));
+        assert!(client.command(&action, None, now));
         assert_eq!(client.set_default("files", Some("open"), now), Some(2));
         assert_eq!(client.set_default("files", None, now), Some(3));
         let lines: Vec<_> = requests.try_iter().map(message).collect();
@@ -440,13 +537,14 @@ mod tests {
             lines[3]["params"],
             json!({"scope":"files","action_id":null})
         );
-        assert!(client.accept_reply(2, None));
-        assert!(client.accept_reply(1, None));
+        assert!(client.accept_reply(2, None, now));
+        assert!(client.accept_reply(1, None, now));
+        assert!(!client.accept_reply(3, None, now + REQUEST_TIMEOUT));
         assert_eq!(
             client.poll_requests(now + REQUEST_TIMEOUT),
             RequestPoll::Expired(3)
         );
-        assert!(!client.accept_reply(3, None));
+        assert!(!client.accept_reply(3, None, now + REQUEST_TIMEOUT));
         assert_eq!(
             client.poll_requests(now + REQUEST_TIMEOUT),
             RequestPoll::Idle
@@ -458,13 +556,13 @@ mod tests {
 
     #[test]
     fn command_replies_match_ids_across_dismissal_and_out_of_order_delivery() {
-        let (mut client, Requests(requests)) = prepare();
+        let (mut client, requests) = prepare();
         let now = Instant::now();
         let action = Action::Copy {
             text: "test".into(),
         };
-        assert!(client.command(&action, now));
-        assert!(client.command(&action, now));
+        assert!(client.command(&action, None, now));
+        assert!(client.command(&action, None, now));
         client.dismiss();
         let lines: Vec<_> = requests.try_iter().map(message).collect();
         assert_eq!(lines.len(), 4);
@@ -484,34 +582,37 @@ mod tests {
             let Some(BackendEvent::Reply { id, error }) = parse(line) else {
                 panic!("expected a command reply");
             };
-            client.accept_reply(id, error);
+            client.accept_reply(id, error, now);
             assert_eq!(
                 client.poll_requests(now),
                 RequestPoll::Wait(REQUEST_TIMEOUT)
             );
             assert_eq!(requests.try_iter().count(), 0);
         }
-        client.accept_reply(1, None);
+        client.accept_reply(1, None, now);
         assert_eq!(client.poll_requests(now), RequestPoll::Idle);
-        assert_eq!(message(requests.try_recv().unwrap())["method"], "dismiss");
+        assert_eq!(
+            message(requests.try_iter().next().unwrap())["method"],
+            "dismiss"
+        );
         assert_eq!(client.poll_requests(now), RequestPoll::Idle);
         assert_eq!(requests.try_iter().count(), 0);
     }
 
     #[test]
     fn a_timeout_never_replays_a_command_or_dismisses_a_reopened_session() {
-        let (mut client, Requests(requests)) = prepare();
+        let (mut client, requests) = prepare();
         let now = Instant::now();
         let action = Action::Run {
             cmd: "example".into(),
         };
-        assert!(client.command(&action, now));
+        assert!(client.command(&action, None, now));
         client.dismiss();
         client.opened();
-        assert!(client.command(&action, now + Duration::from_secs(1)));
+        assert!(client.command(&action, None, now + Duration::from_secs(1)));
         let deadline = now + REQUEST_TIMEOUT;
         assert_eq!(client.poll_requests(deadline), RequestPoll::Expired(1));
-        assert!(!client.accept_reply(1, None));
+        assert!(!client.accept_reply(1, None, deadline));
         assert_eq!(
             client.poll_requests(deadline),
             RequestPoll::Wait(Duration::from_secs(1))
@@ -528,7 +629,7 @@ mod tests {
             .try_iter()
             .map(|r| message(r)["method"].clone())
             .collect();
-        assert_eq!(methods, ["search", "command", "search", "command"]);
+        assert_eq!(methods, ["search", "search"]);
     }
 
     #[test]
@@ -540,6 +641,7 @@ mod tests {
             &Action::Copy {
                 text: "test".into()
             },
+            None,
             now
         ));
         assert_eq!(client.poll_requests(now), RequestPoll::Idle);
@@ -563,8 +665,8 @@ mod tests {
     fn a_closed_outbox_cannot_start_a_search_or_accept_cancellation() {
         let (mut client, requests) = prepare();
         drop(requests);
-        assert_eq!(client.search("query"), None);
-        assert_eq!(client.search(""), None);
+        assert_eq!(client.search("query", Instant::now()), None);
+        assert_eq!(client.search("", Instant::now()), None);
     }
 
     #[test]
@@ -610,23 +712,23 @@ mod tests {
 
     #[test]
     fn queued_edits_replace_the_unsent_warmup_and_each_other() {
-        let (mut client, Requests(requests)) = prepare();
+        let (mut client, requests) = prepare();
         for id in 2..=1001 {
-            assert_eq!(client.search(&id.to_string()), Some(id));
+            assert_eq!(client.search(&id.to_string(), Instant::now()), Some(id));
         }
-        let latest = message(requests.try_recv().unwrap());
+        let latest = message(requests.try_iter().next().unwrap());
         assert_eq!(requests.try_iter().count(), 0);
         assert_eq!(latest["params"], json!({"text": "1001", "search_id": 1001}));
     }
 
     #[test]
     fn edits_during_a_write_queue_one_more_search() {
-        let (mut client, Requests(requests)) = prepare();
-        client.search("first");
-        let first = message(requests.try_recv().unwrap());
-        client.search("next");
-        client.search("last");
-        let last = message(requests.try_recv().unwrap());
+        let (mut client, requests) = prepare();
+        client.search("first", Instant::now());
+        let first = message(requests.try_iter().next().unwrap());
+        client.search("next", Instant::now());
+        client.search("last", Instant::now());
+        let last = message(requests.try_iter().next().unwrap());
         assert_eq!(requests.try_iter().count(), 0);
 
         assert_eq!(first["params"], json!({"text": "first", "search_id": 2}));
@@ -635,14 +737,14 @@ mod tests {
 
     #[test]
     fn search_ids_are_local_to_the_session_and_survive_dismissal() {
-        let (mut first, Requests(requests)) = prepare();
-        let (mut second, Requests(other)) = prepare();
-        let warmup = message(requests.try_recv().unwrap());
+        let (mut first, requests) = prepare();
+        let (mut second, other) = prepare();
+        let warmup = message(requests.try_iter().next().unwrap());
         assert_eq!(warmup["params"], json!({"text": "a", "search_id": 1}));
-        assert_eq!(first.search("x"), Some(2));
+        assert_eq!(first.search("x", Instant::now()), Some(2));
         first.dismiss();
-        assert_eq!(first.search("x"), Some(3));
-        assert_eq!(second.search("y"), Some(2));
+        assert_eq!(first.search("x", Instant::now()), Some(3));
+        assert_eq!(second.search("y", Instant::now()), Some(2));
 
         let messages: Vec<_> = requests.try_iter().map(message).collect();
         assert_eq!(messages.len(), 3);
@@ -654,25 +756,23 @@ mod tests {
 
     #[test]
     fn searches_never_merge_across_cancellation_or_ordered_requests() {
-        let (mut client, Requests(requests)) = prepare();
+        let (mut client, requests) = prepare();
         let action = Action::Run {
             cmd: "example".into(),
         };
-        client.search("before");
-        client.search("");
-        client.search("after");
+        client.search("before", Instant::now());
+        client.search("", Instant::now());
+        client.search("after", Instant::now());
         client.dismiss();
-        client.search("reopened");
+        client.search("reopened", Instant::now());
         assert!(
             client
                 .set_default("example", None, Instant::now())
                 .is_some()
         );
-        client.search("refresh");
-        client.record(&action);
-        client.search("recorded");
-        assert!(client.command(&action, Instant::now()));
-        client.search("final");
+        client.search("refresh", Instant::now());
+        assert!(client.command(&action, None, Instant::now()));
+        client.search("final", Instant::now());
 
         let sequence: Vec<_> = requests
             .try_iter()
@@ -688,8 +788,8 @@ mod tests {
         assert_eq!(
             sequence,
             [
-                "before", "", "after", "dismiss", "reopened", "default", "refresh", "record",
-                "recorded", "command", "final"
+                "before", "", "after", "dismiss", "reopened", "default", "refresh", "command",
+                "final"
             ]
         );
     }
@@ -705,9 +805,8 @@ mod tests {
                 .set_default("example", None, Instant::now())
                 .is_some()
         );
-        client.search("example");
-        client.record(&action);
-        assert!(client.command(&action, Instant::now()));
+        client.search("example", Instant::now());
+        assert!(client.command(&action, Some(&action), Instant::now()));
         drop(client);
 
         let mut output = Vec::new();
