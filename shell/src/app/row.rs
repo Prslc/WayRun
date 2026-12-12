@@ -124,8 +124,19 @@ impl State {
     }
 
     pub fn apply_results(&mut self, items: Vec<ResultItem>, now: Instant) {
-        self.search = None;
-        self.show_results(items, now, true);
+        let refresh = self.search.take();
+        let was_pending = refresh.is_some();
+        if let Some(search) = refresh {
+            self.rows = search.previous;
+        }
+        let rows_changed = self.replace_result_rows(normalize_icons(items), now);
+        if let Some((row_key, key)) = self.panel_resume.take() {
+            self.resume_panel(&row_key, &key);
+        } else if !rows_changed && !was_pending {
+            return;
+        }
+        self.contain();
+        self.retarget_height(now);
     }
 
     /// A notification can already be queued when the next query is sent.
@@ -143,8 +154,7 @@ impl State {
             return ResultUpdate::Ignored;
         };
         if !final_payload {
-            self.apply_partial(payload.items, now);
-            return ResultUpdate::Applied;
+            return ResultUpdate::Ignored;
         }
         let submit = search.held_query.as_ref() == Some(&self.query);
         self.apply_results(payload.items, now);
@@ -160,28 +170,6 @@ impl State {
         if let Some(search) = &mut self.search {
             search.held_query = None;
         }
-    }
-
-    /// A streaming search's intermediate payload: the list updates, but the
-    /// search stays pending and only the final payload resumes a held panel.
-    pub fn apply_partial(&mut self, items: Vec<ResultItem>, now: Instant) {
-        self.show_results(items, now, false);
-    }
-
-    fn show_results(&mut self, items: Vec<ResultItem>, now: Instant, final_payload: bool) {
-        let rows_changed = self.replace_result_rows(normalize_icons(items), now);
-        let resume = if final_payload {
-            self.panel_resume.take()
-        } else {
-            None
-        };
-        if let Some((row_key, key)) = resume {
-            self.resume_panel(&row_key, &key);
-        } else if !rows_changed {
-            return;
-        }
-        self.contain();
-        self.retarget_height(now);
     }
 
     fn replace_result_rows(&mut self, items: Vec<ResultItem>, now: Instant) -> bool {
@@ -248,7 +236,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::app::test_support::{item, run, state};
-    use crate::app::{QueryChange, QueryUpdate};
+    use crate::app::{Body, QueryChange, QueryUpdate};
     use std::time::Duration;
     use std::time::Instant;
     use wayrun_core::wire::ActionItem;
@@ -285,7 +273,11 @@ mod tests {
         assert!(state.click_row(2).is_none());
         assert_eq!(state.cursor.selected, 0);
 
-        state.apply_partial(rows(&["b1", "b2"]), now);
+        assert_eq!(
+            state.receive_results(reply(1, rows(&["b1", "b2"])), false, now),
+            ResultUpdate::Ignored
+        );
+        assert!(state.rows.is_empty());
         assert!(state.click_row(1).is_none());
         assert_eq!(state.cursor.selected, 0);
         assert_eq!(
@@ -301,7 +293,7 @@ mod tests {
         state.query = "b".into();
         state.search_sent(1, now);
         let rows = vec![item("b", None, Some(run("b")), None)];
-        state.apply_partial(rows.clone(), now);
+        state.receive_results(reply(1, rows.clone()), false, now);
         assert!(state.submit_row().is_none());
         assert!(state.click_row(0).is_none());
         assert_eq!(
@@ -429,7 +421,7 @@ mod tests {
         };
         assert_eq!(
             state.receive_results(payload.clone(), false, now),
-            ResultUpdate::Applied
+            ResultUpdate::Ignored
         );
         assert!(state.search_started().is_some());
         assert_eq!(
@@ -504,7 +496,7 @@ mod tests {
         state.query = "old".into();
         state.search_sent(1, now);
         let rows = vec![item("old", None, Some(run("old")), None)];
-        state.apply_partial(rows.clone(), now);
+        state.receive_results(reply(1, rows.clone()), false, now);
         assert!(state.submit_row().is_none());
 
         state.query = "new".into();
@@ -525,7 +517,11 @@ mod tests {
         let now = Instant::now();
         state.query = "query".to_string();
         state.search_sent(1, now);
-        state.apply_partial(vec![item("Old", None, Some(run("old")), None)], now);
+        state.receive_results(
+            reply(1, vec![item("Old", None, Some(run("old")), None)]),
+            false,
+            now,
+        );
         assert!(state.submit_row().is_none());
         state.query.clear();
         assert_eq!(
@@ -595,11 +591,102 @@ mod tests {
         let now = Instant::now();
         state.search_sent(1, now);
 
-        assert!(!state.frame(now + Duration::from_millis(100)).footer.loading);
-        assert!(state.frame(now + Duration::from_millis(200)).footer.loading);
+        assert!(matches!(
+            state.frame(now + Duration::from_millis(100)).body,
+            Body::Loading { elapsed: None }
+        ));
+        assert!(matches!(
+            state.frame(now + Duration::from_millis(200)).body,
+            Body::Loading { elapsed: Some(_) }
+        ));
 
         state.apply_results(Vec::new(), now + Duration::from_millis(200));
-        assert!(!state.frame(now + Duration::from_millis(300)).footer.loading);
+        assert!(matches!(
+            state.frame(now + Duration::from_millis(300)).body,
+            Body::List(_)
+        ));
+    }
+
+    #[test]
+    fn a_fast_identical_refresh_hides_rows_and_restores_the_scroll_window() {
+        let mut state = state();
+        let now = Instant::now();
+        state.query = "file".into();
+        let rows: Vec<_> = (0..10)
+            .map(|i| item(&i.to_string(), None, Some(run(&i.to_string())), None))
+            .collect();
+        state.apply_results(rows.clone(), now);
+        state.presentation.snap_to(state.content_height(), now);
+        state.cursor.selected = 6;
+        state.cursor.first = 4;
+        let height = state.card_height();
+        state.query_sent(QueryChange::Edit, 2, now);
+        assert!(state.rows.is_empty());
+        assert_eq!(state.content_height(), height);
+        let reply_at = now + Duration::from_millis(10);
+        assert!(state.defer_search_frame(reply_at));
+        state.receive_results(reply(2, rows), true, reply_at);
+        assert!(!state.defer_search_frame(reply_at));
+        assert_eq!(state.cursor.selected, 6);
+        assert_eq!(state.cursor.first, 4);
+    }
+
+    #[test]
+    fn repeated_deletions_share_one_frame_deadline_and_clearing_bypasses_it() {
+        let mut state = state();
+        let now = Instant::now();
+        state.query = "abc".into();
+        state.apply_results(vec![item("old", None, Some(run("old")), None)], now);
+        state.query.pop();
+        state.query_sent(QueryChange::Edit, 1, now);
+        assert!(state.defer_search_frame(now));
+        assert!(state.click_row(0).is_none());
+        state.query.pop();
+        state.query_sent(QueryChange::Edit, 2, now + Duration::from_millis(12));
+        assert!(state.defer_search_frame(now + Duration::from_millis(15)));
+        assert!(!state.defer_search_frame(now + Duration::from_millis(16)));
+        assert!(matches!(
+            state.frame(now + Duration::from_millis(16)).body,
+            Body::Loading { elapsed: None }
+        ));
+
+        let later = now + Duration::from_millis(20);
+        state.apply_results(vec![item("a", None, Some(run("a")), None)], later);
+        state.query.push('b');
+        state.query_sent(QueryChange::Edit, 3, later);
+        assert!(state.defer_search_frame(later));
+        state.query.clear();
+        state.query_sent(QueryChange::Edit, 4, later);
+        assert!(!state.defer_search_frame(later));
+        assert!(state.rows.is_empty());
+    }
+
+    #[test]
+    fn slow_search_expands_once_and_reduced_motion_stays_static() {
+        let now = Instant::now();
+        let mut state = state();
+        state.presentation.reduce_motion = true;
+        state.query = "a".into();
+        let initial = state.card_height();
+        state.query_sent(QueryChange::Edit, 1, now);
+        assert!(!state.defer_search_frame(now));
+        assert_eq!(state.content_height(), initial);
+        let later = now + Duration::from_millis(160);
+        assert!(state.show_loading(now, later));
+        assert!(state.card_height() > initial);
+        assert!(!state.animating(later));
+        assert!(matches!(
+            state.frame(later).body,
+            Body::Loading {
+                elapsed: Some(Duration::ZERO)
+            }
+        ));
+        state.query.push('b');
+        state.query_sent(QueryChange::Edit, 2, later);
+        assert_eq!(state.search_started(), Some(now));
+        state.apply_results(Vec::new(), later);
+        assert!(!state.show_loading(now, later));
+        assert_eq!(state.card_height(), state.layout().content_h(0));
     }
 
     #[test]
@@ -632,11 +719,18 @@ mod tests {
         let now = Instant::now();
         state.search_sent(1, now);
 
-        state.apply_partial(vec![item("Files", None, None, None)], now);
-        assert!(state.frame(now + Duration::from_millis(200)).footer.loading);
+        state.receive_results(reply(1, vec![item("Files", None, None, None)]), false, now);
+        assert!(state.rows.is_empty());
+        assert!(matches!(
+            state.frame(now + Duration::from_millis(200)).body,
+            Body::Loading { elapsed: Some(_) }
+        ));
 
         state.apply_results(Vec::new(), now + Duration::from_millis(300));
-        assert!(!state.frame(now + Duration::from_millis(400)).footer.loading);
+        assert!(matches!(
+            state.frame(now + Duration::from_millis(400)).body,
+            Body::List(_)
+        ));
     }
 
     #[test]
@@ -647,10 +741,10 @@ mod tests {
         state.search_sent(1, now);
         let rows = vec![item("Files", None, None, None)];
 
-        state.apply_partial(rows.clone(), now);
+        state.receive_results(reply(1, rows.clone()), false, now);
         state.apply_results(rows, now + Duration::from_millis(10));
 
-        assert!(!state.frame(now + Duration::from_millis(300)).footer.loading);
+        assert_eq!(state.rows[0].title, "Files");
     }
 
     #[test]

@@ -945,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_actions_cancels_held_enter_unless_preedit_blocks_it() {
+    fn requesting_actions_while_loading_cancels_held_enter_unless_composing() {
         let now = Instant::now();
         for preedit in [false, true] {
             let mut state = state();
@@ -959,8 +959,8 @@ mod tests {
             assert!(state.submit_row().is_none());
 
             state.preedit_active = preedit;
-            assert_eq!(state.open_actions(), !preedit);
-            assert_eq!(state.menu.is_some(), !preedit);
+            assert!(!state.open_actions());
+            assert!(state.menu.is_none());
             state.preedit_active = false;
 
             let payload = SearchResults {
@@ -1294,8 +1294,9 @@ mod tests {
                 QueryUpdate::Started
             );
 
+            assert!(state.menu.is_none());
             if closed {
-                assert!(state.close_actions());
+                state.close_actions();
             }
             let payload = || SearchResults {
                 search_id: 17,
@@ -1303,15 +1304,14 @@ mod tests {
             };
             assert_eq!(
                 state.receive_results(payload(), false, now),
-                ResultUpdate::Applied
+                ResultUpdate::Ignored
             );
             assert!(state.menu.is_none());
-            let installed = state.rows.as_ptr();
+            assert!(state.rows.is_empty());
             assert_eq!(
                 state.receive_results(payload(), true, now),
                 ResultUpdate::Applied
             );
-            assert_eq!(state.rows.as_ptr(), installed);
 
             if closed {
                 assert!(state.menu.is_none());

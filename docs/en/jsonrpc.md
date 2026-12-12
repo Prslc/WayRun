@@ -36,10 +36,18 @@ For a `command` with an `id`, the core replies with that ID after the handler
 returns. A detached launch confirms handoff to the system helper. The launched
 application can still fail later. A plugin action waits for the host's reply.
 
-The shell waits up to six seconds for the final result of each search.
-Editing the query restarts this deadline. Partial results keep the original
-deadline. On timeout the shell cancels the search, clears partial rows and
-discards any held Enter press. Late results are ignored.
+The shell starts each search immediately. When refreshing visible results it
+holds the last complete frame for up to 16 ms so fast replies can appear
+with the edit. The old rows stop accepting input immediately. If the search
+is still pending, the shell hides the list, preview and action panel, holds
+the card height and shows a centered indicator 150 ms after the search began.
+Consecutive edits share this delay. With reduced motion the indicator is static.
+The shell displays only the final results. An Enter press during the wait
+applies once to the current query's final results.
+
+Each edit restarts the six-second search deadline and discards any held
+Enter press. Partial results keep the original deadline. On timeout the shell
+cancels the search, discards any held Enter press and ignores late results.
 
 The shell queues up to 32 outgoing batches and reserves an extra slot for
 cancellation or dismissal. Up to 32 commands and default changes can await

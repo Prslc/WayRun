@@ -10,10 +10,11 @@ mod row;
 mod test_support;
 
 use std::env;
+use std::mem;
 use std::time::{Duration, Instant};
 
 use wayrun_core::wire::{IconShape, Preview, ResultItem, TextFormat};
-use wayrun_ui::geom::{Layout, Rect};
+use wayrun_ui::geom::{GAP, Layout, ROW_H, Rect};
 use wayrun_ui::icons::IconClip;
 use wayrun_ui::present::{Presentation, RowMotion};
 use wayrun_ui::view::{
@@ -31,8 +32,10 @@ pub use self::row::{Launch, ResultUpdate};
 
 /// The field's caret blink interval.
 pub const CARET_BLINK_MS: u64 = 500;
-/// How long a search may run before the footer says it is still working.
+/// Avoid flashing a spinner for local searches.
 pub const SEARCH_LOADING_DELAY: Duration = Duration::from_millis(150);
+/// Coalesce a fast refresh with the edit that triggered it.
+const SEARCH_FRAME_DELAY: Duration = Duration::from_millis(16);
 
 pub enum QueryChange {
     Edit,
@@ -58,8 +61,11 @@ struct PendingSearch {
     submitted: Instant,
     /// Text at the time Enter was pressed, in case an edit precedes dispatch.
     held_query: Option<String>,
-    /// Keystrokes inside one wait share the footer's loading clock.
+    /// Keystrokes inside one wait share the loading clock.
     started: Instant,
+    height: f32,
+    /// Only retained during the delay to match motion on a fast refresh.
+    previous: Vec<ResultItem>,
 }
 
 #[derive(Default)]
@@ -207,6 +213,9 @@ impl State {
     /// window for a split or fixed card. The footer, blur and reflow read it.
     pub fn content_height(&self) -> f32 {
         let layout = self.layout();
+        if let Some(search) = &self.search {
+            return search.height;
+        }
         let pristine = self.rows.is_empty() && self.query.is_empty();
         if layout.fixed_height && !pristine {
             return layout.fixed_h();
@@ -248,18 +257,65 @@ impl State {
     /// Note a sent search: the first of a wait starts the loading clock, and a
     /// later keystroke leaves it alone. Returns whether the clock started.
     fn search_sent(&mut self, id: u64, now: Instant) -> bool {
-        let started = self.search_started();
+        if let Some(search) = &mut self.search {
+            search.id = id;
+            search.submitted = now;
+            search.held_query = None;
+            return false;
+        }
+        let height = self.card_height();
+        self.presentation.snap_to(height, now);
         self.search = Some(PendingSearch {
             id,
             submitted: now,
             held_query: None,
-            started: started.unwrap_or(now),
+            started: now,
+            height,
+            previous: mem::take(&mut self.rows),
         });
-        started.is_none()
+        self.menu = None;
+        self.row_motion.clear();
+        self.split_drawn = false;
+        self.resync_hover();
+        true
     }
 
     pub fn search_started(&self) -> Option<Instant> {
         self.search.as_ref().map(|search| search.started)
+    }
+
+    pub fn search_frame_deadline(&self) -> Option<Instant> {
+        let search = self.search.as_ref()?;
+        (!search.previous.is_empty()).then_some(search.started + SEARCH_FRAME_DELAY)
+    }
+
+    pub fn defer_search_frame(&self, now: Instant) -> bool {
+        self.search_frame_deadline()
+            .is_some_and(|deadline| now < deadline)
+    }
+
+    pub fn show_loading(&mut self, started: Instant, now: Instant) -> bool {
+        let layout = self.layout();
+        let Some(search) = self
+            .search
+            .as_mut()
+            .filter(|search| search.started == started)
+        else {
+            return false;
+        };
+        search.previous = Vec::new();
+        search.height = if layout.fixed_height {
+            layout.fixed_h()
+        } else {
+            search.height.max(layout.empty_h() + GAP + ROW_H)
+        };
+        self.retarget_height(now);
+        true
+    }
+
+    fn loading_elapsed(&self, now: Instant) -> Option<Duration> {
+        now.saturating_duration_since(self.search_started()?)
+            .checked_sub(SEARCH_LOADING_DELAY)
     }
 
     pub fn queue_busy(&mut self, busy: bool) {
@@ -314,6 +370,15 @@ impl State {
         let panel_title = self.menu_title();
         let layout = self.presentation.frame_layout(now);
         let body = match &self.menu {
+            _ if self.search.is_some() => Body::Loading {
+                elapsed: self.loading_elapsed(now).map(|elapsed| {
+                    if self.presentation.reduce_motion {
+                        Duration::ZERO
+                    } else {
+                        elapsed
+                    }
+                }),
+            },
             Some(menu) => Body::Panel(PanelView {
                 actions: RowWindow::new(menu.actions(), menu.cursor().first, &layout, |action| {
                     RowView {
@@ -344,16 +409,11 @@ impl State {
 
         let selected_row = self.rows.get(self.cursor.selected);
         let panel = self.menu.is_some();
-        let loading = self
-            .search_started()
-            .is_some_and(|started| now.saturating_duration_since(started) >= SEARCH_LOADING_DELAY);
         let footer = FooterView {
             rows: self.rows.len(),
             action_count: self.menu.as_ref().map_or(0, |menu| menu.actions().len()),
             query_empty: self.query.is_empty(),
             panel,
-            searching: self.search.is_some(),
-            loading,
             backend_issue: self.backend_issue,
             has_actions: selected_row.is_some_and(|row| !row.actions.is_empty()),
             can_default: self.selected_default().is_some(),
@@ -627,7 +687,7 @@ mod tests {
                     }
                     None => panic!("the selected row has a preview"),
                 },
-                Body::Panel(_) => panic!("the list owns the card"),
+                _ => panic!("the list owns the card"),
             }
         }
 
@@ -663,7 +723,7 @@ mod tests {
                 }
                 _ => panic!("the selected row has a text preview"),
             },
-            Body::Panel(_) => panic!("the list owns the card"),
+            _ => panic!("the list owns the card"),
         }
         assert_eq!(
             state.content_height(),
@@ -691,7 +751,7 @@ mod tests {
                 Some(PreviewView::Markdown { text }) => assert_eq!(*text, "# title"),
                 _ => panic!("the selected row has a markdown preview"),
             },
-            Body::Panel(_) => panic!("the list owns the card"),
+            _ => panic!("the list owns the card"),
         }
         assert_eq!(
             state.content_height(),

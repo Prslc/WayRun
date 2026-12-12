@@ -5,6 +5,7 @@ use super::State;
 impl State {
     pub fn animating(&self, now: Instant) -> bool {
         self.presentation.animating(now)
+            || (!self.presentation.reduce_motion && self.loading_elapsed(now).is_some())
             || self
                 .row_motion
                 .iter()

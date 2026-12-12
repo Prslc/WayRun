@@ -204,7 +204,7 @@ pub(super) fn draw_footer(ctx: &mut DrawCtx) {
         footer.has_actions,
         footer.can_default,
         footer.is_default,
-        footer.searching || footer.backend_issue.is_some(),
+        footer.backend_issue.is_some(),
     );
 
     let count = if let Some(issue) = footer.backend_issue {
@@ -222,8 +222,6 @@ pub(super) fn draw_footer(ctx: &mut DrawCtx) {
             "footer.count_action_one",
             "footer.count_action_many",
         )
-    } else if footer.loading {
-        t!("footer.searching").to_string()
     } else if empty {
         String::new()
     } else {

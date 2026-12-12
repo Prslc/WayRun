@@ -71,10 +71,20 @@ impl Shell {
             app::QueryUpdate::Cleared => self.redraw(),
             app::QueryUpdate::Continued => {}
             app::QueryUpdate::Started => {
+                let loading_at = now + app::SEARCH_LOADING_DELAY;
+                let first = self.app.search_frame_deadline().unwrap_or(loading_at);
                 let _ = self.loop_handle.insert_source(
-                    Timer::from_duration(app::SEARCH_LOADING_DELAY),
+                    Timer::from_deadline(first),
                     move |_, _, state: &mut Shell| {
-                        if state.app.search_started() == Some(now) {
+                        if state.app.search_started() != Some(now) {
+                            return TimeoutAction::Drop;
+                        }
+                        let tick = Instant::now();
+                        if tick < loading_at {
+                            state.redraw();
+                            return TimeoutAction::ToInstant(loading_at);
+                        }
+                        if state.app.show_loading(now, tick) {
                             state.redraw();
                         }
                         TimeoutAction::Drop

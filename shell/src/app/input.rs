@@ -361,6 +361,7 @@ mod tests {
             let mut state = state();
             let rows = ["one", "two", "three"].map(|name| item(name, None, Some(run(name)), None));
             state.apply_results(rows.into(), now);
+            state.presentation.snap_to(state.content_height(), now);
             let (x, y) = row_center(&state, 2);
             let edit = state.update(Input::Field(FieldKey::Text("B")), now);
             assert!(matches!(
@@ -380,7 +381,7 @@ mod tests {
             );
             assert_eq!(
                 state.update(results(2, "partial", false), now).effect,
-                Effect::ResultsApplied
+                Effect::None
             );
             let final_effect = state.update(results(2, "B", true), now).effect;
             if keyboard {
@@ -409,10 +410,15 @@ mod tests {
             let row = with_actions(item("a", None, Some(run("a")), None), &["details"]);
             state.apply_results(vec![row], now);
             state.query = "b".into();
+            state.presentation.snap_to(state.content_height(), now);
             if pending {
                 state.query_sent(QueryChange::Edit, 2, now);
             }
-            assert!(state.update(panel(), now).panel_changed);
+            assert_eq!(state.update(panel(), now).panel_changed, !pending);
+            if pending {
+                assert!(state.menu.is_none());
+                assert_eq!(state.update(Input::Complete, now).effect, Effect::None);
+            }
             if !pending {
                 state.update(
                     Input::Composition {
@@ -424,9 +430,15 @@ mod tests {
                 );
             }
             let (x, y) = row_center(&state, 0);
-            assert_eq!(state.update(enter(), now).effect, Effect::None);
+            if !pending {
+                assert_eq!(state.update(enter(), now).effect, Effect::None);
+            }
             assert_eq!(state.update(Input::Click(x, y), now).effect, Effect::None);
             if pending {
+                assert_eq!(
+                    state.update(Input::Click(0.0, 0.0), now).effect,
+                    Effect::Dismiss
+                );
                 assert_eq!(
                     state.update(results(2, "b", true), now).effect,
                     Effect::ResultsApplied

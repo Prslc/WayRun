@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A search refresh waits up to 16 ms to paint the edit and new results
+  together, avoiding a blank flash on fast replies. Slower searches hide
+  the old list and show a centered progress indicator after 150 ms.
+  The launcher shows only the final results of a streaming search.
 - The launcher hides immediately after queuing a launch. A non-resident
   launcher waits up to six seconds for command replies before exiting.
 - JSON-RPC `command` requests report detected execution failures with error

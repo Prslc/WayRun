@@ -166,6 +166,11 @@ impl Shell {
         if self.layer.is_none() || !self.configured {
             return;
         }
+        // Keep the last complete frame until the reply or the short redraw deadline.
+        if self.app.defer_search_frame(now) {
+            self.needs_present = true;
+            return;
+        }
 
         let (physical_w, physical_h) = self.physical_size();
         if physical_w == 0 || physical_h == 0 {
@@ -256,6 +261,9 @@ impl Shell {
     /// A blink: repaint the caret over the restored patch and commit, without
     /// re-rendering the surface.
     pub(super) fn present_caret(&mut self, now: Instant) {
+        if self.needs_present {
+            return;
+        }
         self.restore_caret_patch();
         if let Some(pixmap) = self.pixmap.as_mut() {
             let frame = self.app.frame(now);

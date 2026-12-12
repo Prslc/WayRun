@@ -10,7 +10,7 @@ use crate::view::{Body, Frame};
 
 use super::DrawCtx;
 use super::canvas::Canvas;
-use super::{card, field, footer, list, panel, preview};
+use super::{card, field, footer, list, loading, panel, preview};
 
 pub fn draw(
     pixmap: &mut Pixmap,
@@ -70,6 +70,10 @@ pub fn draw(
     mark("query");
 
     match &ctx.frame.body {
+        Body::Loading {
+            elapsed: Some(elapsed),
+        } => loading::draw(&mut ctx, *elapsed),
+        Body::Loading { elapsed: None } => {}
         Body::Panel(_) => panel::draw_actions(&mut ctx),
         Body::List(view) if !view.rows.is_empty() => {
             let preview = view.preview;
@@ -82,7 +86,10 @@ pub fn draw(
     }
     mark("list");
 
-    if layout.footer && layout.footer_fits(ctx.frame.card_h) {
+    if !matches!(frame.body, Body::Loading { .. })
+        && layout.footer
+        && layout.footer_fits(ctx.frame.card_h)
+    {
         footer::draw_footer(&mut ctx);
         mark("footer");
     }
@@ -190,6 +197,30 @@ mod tests {
             true,
         );
         pixmap
+    }
+
+    #[test]
+    fn loading_animates_below_the_field_with_the_footer_hidden() {
+        use std::time::Duration;
+
+        let mut frame = test_frame((840, 500));
+        frame.layout.footer = false;
+        frame.card_h = frame.layout.content_h(2);
+        frame.content_h = frame.card_h;
+        frame.body = Body::Loading { elapsed: None };
+        let waiting = render(&frame);
+        frame.body = Body::Loading {
+            elapsed: Some(Duration::ZERO),
+        };
+        let first = render(&frame);
+        frame.body = Body::Loading {
+            elapsed: Some(Duration::from_millis(430)),
+        };
+        let next = render(&frame);
+        let top = frame.layout.rows_top(frame.surface) as usize * frame.surface.0 as usize;
+        assert_eq!(&first.pixels()[..top], &next.pixels()[..top]);
+        assert_ne!(&waiting.pixels()[top..], &first.pixels()[top..]);
+        assert_ne!(&first.pixels()[top..], &next.pixels()[top..]);
     }
 
     #[test]

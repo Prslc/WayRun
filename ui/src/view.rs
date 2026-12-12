@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::FontConfig;
 use crate::geom::{AA_PAD, Layout, MAX_ROWS, Rect};
@@ -97,6 +97,10 @@ pub struct PanelView<'a> {
 }
 
 pub enum Body<'a> {
+    /// The card stays blank during the delay, then shows the indicator.
+    Loading {
+        elapsed: Option<Duration>,
+    },
     List(ListView<'a>),
     Panel(PanelView<'a>),
 }
@@ -114,10 +118,6 @@ pub struct FooterView<'a> {
     pub action_count: usize,
     pub query_empty: bool,
     pub panel: bool,
-    /// A search is in flight; the footer holds its no-match note.
-    pub searching: bool,
-    /// A search has been in flight past the delay; the footer says so.
-    pub loading: bool,
     pub backend_issue: Option<BackendIssue>,
     pub has_actions: bool,
     pub can_default: bool,

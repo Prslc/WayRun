@@ -33,6 +33,7 @@ mod field;
 mod footer;
 mod frame;
 mod list;
+mod loading;
 mod markdown;
 mod panel;
 mod preview;
