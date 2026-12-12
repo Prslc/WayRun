@@ -12,10 +12,13 @@ mod test_support;
 use std::env;
 use std::time::{Duration, Instant};
 
-use wayrun_core::wire::{Preview, ResultItem, TextFormat};
+use wayrun_core::wire::{IconShape, Preview, ResultItem, TextFormat};
 use wayrun_ui::geom::{Layout, Rect};
+use wayrun_ui::icons::IconClip;
 use wayrun_ui::present::{Presentation, RowMotion};
-use wayrun_ui::view::{Body, FieldView, FooterView, Frame, ListView, PanelView, PreviewView};
+use wayrun_ui::view::{
+    Body, FieldView, FooterView, Frame, ListView, PanelView, PreviewView, RowView, RowWindow,
+};
 
 use self::menu::PanelKey;
 use self::row::ResultId;
@@ -114,6 +117,13 @@ pub struct State {
     pub caret_visible: bool,
     pub caret_at: Instant,
     search: Option<PendingSearch>,
+}
+
+pub fn icon_clip(shape: Option<IconShape>) -> IconClip {
+    match shape {
+        Some(IconShape::Circle) => IconClip::Circle,
+        Some(IconShape::Square) | None => IconClip::Square,
+    }
 }
 
 impl State {
@@ -276,18 +286,30 @@ impl State {
             None
         };
         let panel_title = self.menu_title();
+        let layout = self.presentation.frame_layout(now);
         let body = match &self.menu {
             Some(menu) => Body::Panel(PanelView {
-                actions: menu.actions(),
-                first: menu.cursor().first,
+                actions: RowWindow::new(menu.actions(), menu.cursor().first, &layout, |action| {
+                    RowView {
+                        title: &action.title,
+                        icon: action.icon.as_deref(),
+                        expand: !action.children.is_empty(),
+                        ..RowView::default()
+                    }
+                }),
                 selected: menu.cursor().selected,
                 hovered: hovered_action,
                 marked: menu.marked(self.rows.get(menu.parent)),
             }),
             None => Body::List(ListView {
-                rows: &self.rows,
+                rows: RowWindow::new(&self.rows, self.cursor.first, &layout, |row| RowView {
+                    title: &row.title,
+                    summary: row.summary.as_deref(),
+                    icon: row.icon.as_deref(),
+                    icon_clip: icon_clip(row.icon_shape),
+                    ..RowView::default()
+                }),
                 motion: &self.row_motion,
-                first: self.cursor.first,
                 selected: self.cursor.selected,
                 hovered: hovered_row,
                 preview,
@@ -329,7 +351,7 @@ impl State {
             surface: self.surface,
             scale: self.scale_factor(),
             timing: self.timing,
-            layout: self.presentation.frame_layout(now),
+            layout,
             card_h: self.presentation.card_height(),
             content_h: self.content_height(),
             last_paint: self.last_paint,
@@ -390,6 +412,74 @@ impl State {
 mod tests {
     use super::*;
     use wayrun_core::wire::Action;
+
+    #[test]
+    fn compiled_icons_match_the_wire_vocabulary() {
+        use wayrun_core::wire::{BUILTIN_FALLBACK, BUILTIN_GLYPHS};
+        use wayrun_ui::icons::{FALLBACK_GLYPH, builtin_names};
+
+        let mut compiled: Vec<_> = builtin_names().collect();
+        let mut known = BUILTIN_GLYPHS.to_vec();
+        compiled.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(compiled, known);
+        assert_eq!(
+            BUILTIN_FALLBACK.strip_prefix("builtin:"),
+            Some(FALLBACK_GLYPH)
+        );
+    }
+
+    #[test]
+    fn scrolled_rows_borrow_the_visible_text_and_keep_absolute_indices() {
+        use crate::app::test_support::item;
+
+        let mut state = State::new();
+        state.presentation.appearance.layout.max_rows = 2;
+        state.rows = (0..6)
+            .map(|i| item(&format!("row-{i}"), Some("detail"), None, Some("icon")))
+            .collect();
+        state.rows[4].icon_shape = Some(IconShape::Circle);
+        state.cursor.selected = 4;
+        state.contain();
+        let frame = state.frame(Instant::now());
+        let Body::List(list) = &frame.body else {
+            panic!("expected list")
+        };
+        let rows: Vec<_> = list.rows.iter().collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, 3);
+        assert_eq!(rows[1].0, list.selected);
+        assert_eq!(rows[0].1.icon_clip, IconClip::Square);
+        assert_eq!(rows[1].1.icon_clip, IconClip::Circle);
+        assert_eq!(rows[1].1.title.as_ptr(), state.rows[4].title.as_ptr());
+        assert_eq!(rows[1].1.summary, Some("detail"));
+        assert_eq!(rows[1].1.icon, Some("icon"));
+    }
+
+    #[test]
+    fn the_panel_projects_only_the_current_level() {
+        use crate::app::test_support::{file_row, plugin_action, run, submenu};
+
+        let mut state = State::new();
+        let action = plugin_action("Details", run("details"), "details", true);
+        state.rows = vec![file_row("file:///a", vec![submenu("Group", vec![action])])];
+        assert!(state.open_actions());
+        let now = Instant::now();
+        let Body::Panel(panel) = state.frame(now).body else {
+            panic!("expected panel")
+        };
+        let (_, group) = panel.actions.iter().next().unwrap();
+        assert_eq!(group.title, "Group");
+        assert!(group.expand);
+        assert!(matches!(state.menu_enter(), MenuEnter::Opened));
+        let Body::Panel(panel) = state.frame(now).body else {
+            panic!("expected submenu")
+        };
+        let (_, leaf) = panel.actions.iter().next().unwrap();
+        assert_eq!(leaf.title, "Details");
+        assert!(!leaf.expand);
+        assert_eq!(panel.marked, Some(0));
+    }
 
     #[test]
     fn the_fractional_scale_overrides_the_integer_one() {

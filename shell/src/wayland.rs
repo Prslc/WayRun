@@ -39,12 +39,10 @@ use crate::app::{self, State as Launcher};
 use crate::session::backend::{BackendClient, BackendEvent, RequestPoll};
 use crate::session::ipc;
 use crate::wayland::ime::{Pending, TextInputState};
-use wayrun_core::wire::IconShape;
-use wayrun_ui::config::{AppearanceConfig, Mode};
-use wayrun_ui::icons::{IconCache, IconKey};
+use wayrun_ui::config::AppearanceConfig;
+use wayrun_ui::icons::{IconCache, IconClip, IconKey};
 use wayrun_ui::markdown::MarkdownCache;
 use wayrun_ui::text::TextEngine;
-use wayrun_ui::theme;
 
 /// A changed rectangle in physical buffer pixels. `full` means the whole buffer, a
 /// zero-size rect means nothing changed; it keeps the two shm buffers in step.
@@ -317,10 +315,7 @@ impl Shell {
         match event {
             BackendEvent::Theme(config) => {
                 self.icons.drop_tinted();
-                self.app.set_system_theme(
-                    theme::Theme::from_config(&config),
-                    Mode::from_wire(config.mode.as_deref()),
-                );
+                self.app.set_system_theme(&config);
             }
             BackendEvent::Results {
                 payload,
@@ -370,12 +365,12 @@ impl Shell {
             // action glyphs tinted to their theme colour.
             if let Some(path) = &row.icon {
                 self.icons
-                    .warm(path, icon_size, row.icon_shape.unwrap_or_default());
+                    .warm(path, icon_size, app::icon_clip(row.icon_shape));
             }
             for action in &row.actions {
                 if let Some(path) = &action.icon {
                     self.icons
-                        .warm_tinted(path, icon_size, fg, IconShape::Square);
+                        .warm_tinted(path, icon_size, fg, IconClip::Square);
                 }
             }
         }

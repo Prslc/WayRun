@@ -142,7 +142,7 @@ pub enum IconShape {
     Circle,
 }
 
-/// One result row, shared by the core, the shell and the UI.
+/// One result row sent from the core to the shell.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ResultItem {
     pub title: String,

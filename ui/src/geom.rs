@@ -1,4 +1,5 @@
 pub const ROW_H: f32 = 64.0;
+pub const MAX_ROWS: usize = 8;
 pub const PAD: f32 = 14.0;
 pub const SEARCH_H: f32 = 52.0;
 pub const GAP: f32 = 10.0;

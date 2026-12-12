@@ -1,4 +1,4 @@
-use crate::geom::{Align, Layout};
+use crate::geom::{Align, Layout, MAX_ROWS};
 use crate::present::ENTRANCE_MS;
 use crate::theme;
 
@@ -49,16 +49,6 @@ pub enum Mode {
     #[default]
     Dark,
     Light,
-}
-
-impl Mode {
-    /// The core sends `"light"` or `"dark"`; anything else is treated as dark.
-    pub fn from_wire(mode: Option<&str>) -> Self {
-        match mode {
-            Some("light") => Self::Light,
-            _ => Self::Dark,
-        }
-    }
 }
 
 /// The `[colors]` root plus the `[colors.dark]`/`[colors.light]` tables layered
@@ -392,7 +382,10 @@ impl AppearanceConfig {
             self.layout.align,
             layout.align.as_deref().and_then(parse_align)
         );
-        assign!(self.layout.max_rows, layout.max_rows.map(|v| v.clamp(1, 8)));
+        assign!(
+            self.layout.max_rows,
+            layout.max_rows.map(|v| v.clamp(1, MAX_ROWS))
+        );
         assign!(
             self.layout.preview_ratio,
             layout.preview_ratio.and_then(clamp_preview_ratio)
@@ -685,14 +678,6 @@ mod tests {
         assert_eq!(light.fg, Some([0xee, 0xee, 0xee]));
         assert_eq!(light.container, Some([0x22, 0x22, 0x22]));
         assert_eq!(light.primary, Some([0x7a, 0xa2, 0xf7]));
-    }
-
-    #[test]
-    fn the_core_mode_names_map_to_a_table() {
-        assert_eq!(Mode::from_wire(Some("light")), Mode::Light);
-        assert_eq!(Mode::from_wire(Some("dark")), Mode::Dark);
-        assert_eq!(Mode::from_wire(None), Mode::Dark);
-        assert_eq!(Mode::from_wire(Some("sepia")), Mode::Dark);
     }
 
     #[test]

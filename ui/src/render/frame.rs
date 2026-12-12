@@ -143,23 +143,16 @@ mod tests {
 
     #[test]
     fn a_markdown_preview_paints_structured_text() {
-        use crate::view::{ListView, PreviewView};
-        use wayrun_core::wire::ResultItem;
+        use crate::view::{ListView, PreviewView, RowView, RowWindow};
 
         let mut frame = test_frame((1600, 1080));
-        let rows = vec![ResultItem {
-            title: "note".into(),
-            summary: None,
-            on_click: None,
-            icon: None,
-            icon_shape: None,
-            preview: None,
-            actions: Vec::new(),
+        let rows = [RowView {
+            title: "note",
+            ..RowView::default()
         }];
         frame.body = Body::List(ListView {
-            rows: &rows,
+            rows: RowWindow::new(&rows, 0, &frame.layout, |row| *row),
             motion: &[],
-            first: 0,
             selected: 0,
             hovered: None,
             preview: Some(PreviewView::Markdown {
@@ -437,23 +430,11 @@ mod tests {
     fn regional_animation_frames_match_full_redraws_at_fractional_scale() {
         use std::time::Duration;
 
-        use wayrun_core::wire::ResultItem;
-
         use crate::present::RowMotion;
-        use crate::view::{ListView, PreviewView};
+        use crate::view::{ListView, PreviewView, RowView, RowWindow};
 
         let now = Instant::now();
-        let rows: Vec<_> = (0..5)
-            .map(|i| ResultItem {
-                title: format!("Result {i}"),
-                summary: Some("Result summary".into()),
-                on_click: None,
-                icon: None,
-                icon_shape: None,
-                preview: None,
-                actions: Vec::new(),
-            })
-            .collect();
+        let titles: Vec<_> = (0..5).map(|i| format!("Result {i}")).collect();
         let motion = [252.0, -148.0].map(|offset| {
             Some(RowMotion {
                 offset,
@@ -505,9 +486,12 @@ mod tests {
                     frame.layout.content_h(count)
                 };
                 frame.body = Body::List(ListView {
-                    rows: &rows[..count],
+                    rows: RowWindow::new(&titles[..count], 0, &frame.layout, |title| RowView {
+                        title,
+                        summary: Some("Result summary"),
+                        ..RowView::default()
+                    }),
                     motion: &motion,
-                    first: 0,
                     selected: 0,
                     hovered: None,
                     preview,

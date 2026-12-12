@@ -9,11 +9,22 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, PixmapPaint, Transform};
-use wayrun_core::wire::IconShape;
 
+pub use self::builtin::FALLBACK_GLYPH;
 use self::cache::{Cache, Variant};
 use self::queue::DecodeQueue;
 use self::render::{render, render_glyph};
+
+pub fn builtin_names() -> impl Iterator<Item = &'static str> {
+    builtin::GLYPHS.iter().map(|(name, _)| *name)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IconClip {
+    #[default]
+    Square,
+    Circle,
+}
 
 /// One decode a frame asked for: what the worker renders and the key it lands
 /// under, so a repeat ask is told apart from a first one.
@@ -30,7 +41,7 @@ pub struct IconDraw<'a> {
     pub y: f32,
     pub size: u32,
     pub opacity: f32,
-    pub shape: IconShape,
+    pub shape: IconClip,
 }
 
 pub struct IconCache {
@@ -76,7 +87,7 @@ impl IconCache {
         self.cache.drop_tinted();
     }
 
-    pub fn warm(&mut self, path: &str, size: u32, shape: IconShape) {
+    pub fn warm(&mut self, path: &str, size: u32, shape: IconClip) {
         let variant = Variant {
             size,
             shape,
@@ -87,7 +98,7 @@ impl IconCache {
         }
     }
 
-    pub fn warm_tinted(&mut self, path: &str, size: u32, color: [u8; 3], shape: IconShape) {
+    pub fn warm_tinted(&mut self, path: &str, size: u32, color: [u8; 3], shape: IconClip) {
         let variant = Variant {
             size,
             shape,
@@ -192,10 +203,10 @@ where
 
 /// Clip a decoded icon to its box shape; the mask runs on the decode thread, so
 /// a frame never scans pixels.
-fn clip(icon: &mut Pixmap, shape: IconShape) {
+fn clip(icon: &mut Pixmap, shape: IconClip) {
     match shape {
-        IconShape::Square => return,
-        IconShape::Circle => {}
+        IconClip::Square => return,
+        IconClip::Circle => {}
     }
     let width = icon.width() as f32;
     let height = icon.height() as f32;
@@ -225,7 +236,7 @@ mod tests {
         for i in 0..608 {
             let path = format!("/nonexistent/{i}.png");
             cache.aspect(&path);
-            cache.warm(&path, 512, IconShape::Square);
+            cache.warm(&path, 512, IconClip::Square);
             let (id, key) = queue.try_recv().unwrap();
             let image = (i < 96).then(|| Pixmap::new(512, 512).unwrap());
             assert!(cache.insert(id, key, image));
@@ -240,19 +251,19 @@ mod tests {
     fn a_recent_preview_survives_eviction_by_a_tinted_icon() {
         let (mut cache, queue) = test_cache();
         for i in 0..16 {
-            cache.warm(&i.to_string(), 512, IconShape::Square);
+            cache.warm(&i.to_string(), 512, IconClip::Square);
             let (id, key) = queue.try_recv().unwrap();
             cache.insert(id, key, Pixmap::new(512, 512));
         }
-        cache.warm("0", 512, IconShape::Square);
-        cache.warm_tinted("0", 512, [0; 3], IconShape::Square);
+        cache.warm("0", 512, IconClip::Square);
+        cache.warm_tinted("0", 512, [0; 3], IconClip::Square);
         let (id, key) = queue.try_recv().unwrap();
         cache.insert(id, key, Pixmap::new(512, 512));
         assert_eq!(cache.cache.stats().0, 16 * 1024 * 1024);
         cache.drop_tinted();
         assert_eq!(cache.cache.stats().0, 15 * 1024 * 1024);
-        cache.warm("0", 512, IconShape::Square);
-        cache.warm("1", 512, IconShape::Square);
+        cache.warm("0", 512, IconClip::Square);
+        cache.warm("1", 512, IconClip::Square);
         assert_eq!(queue.try_recv().unwrap().1.path, "1");
         cache.forget("0");
         assert_eq!(cache.cache.stats().0, 14 * 1024 * 1024);
@@ -287,10 +298,10 @@ mod tests {
     fn visible_requests_promote_once_and_displace_warm_entries() {
         let (mut cache, queue) = test_cache();
         let color = [20, 30, 40];
-        cache.warm("running", 30, IconShape::Square);
+        cache.warm("running", 30, IconClip::Square);
         let (id, key) = queue.try_recv().unwrap();
         for i in 0..1024 {
-            cache.warm_tinted(&format!("item-{i}"), 30, color, IconShape::Square);
+            cache.warm_tinted(&format!("item-{i}"), 30, color, IconClip::Square);
         }
         let mut target = Pixmap::new(30, 30).unwrap();
         cache.draw(&mut target, plain("visible", 0.0, 0.0, 30));
@@ -308,15 +319,15 @@ mod tests {
         assert_eq!(&decoded[..2], ["visible", "item-7"]);
         assert_eq!(decoded.len(), queue::MAX_PENDING - 1);
         assert_eq!(decoded.iter().filter(|path| *path == "item-7").count(), 1);
-        cache.warm_tinted("item-30", 30, color, IconShape::Square);
+        cache.warm_tinted("item-30", 30, color, IconClip::Square);
         assert_eq!(queue.try_recv().unwrap().1.path, "item-30");
     }
 
     #[test]
     fn a_new_frame_replaces_old_previews_and_new_results_replace_warmups() {
         let (mut cache, queue) = test_cache();
-        cache.warm("running", 30, IconShape::Square);
-        cache.warm_tinted("old-action", 30, [0; 3], IconShape::Square);
+        cache.warm("running", 30, IconClip::Square);
+        cache.warm_tinted("old-action", 30, [0; 3], IconClip::Square);
         cache.discard_queued();
         let mut target = Pixmap::new(30, 30).unwrap();
         for i in 0..100 {
@@ -329,7 +340,7 @@ mod tests {
         assert_eq!(key.path, "99");
         cache.insert(id, key, None);
         assert!(queue.try_recv().is_err());
-        cache.warm("12", 30, IconShape::Square);
+        cache.warm("12", 30, IconClip::Square);
         assert_eq!(queue.try_recv().unwrap().1.path, "12");
     }
 
@@ -339,9 +350,9 @@ mod tests {
             let (mut cache, queue) = test_cache();
             let request = |cache: &mut IconCache| {
                 if tinted {
-                    cache.warm_tinted("icon", 30, [0; 3], IconShape::Square);
+                    cache.warm_tinted("icon", 30, [0; 3], IconClip::Square);
                 } else {
-                    cache.warm("icon", 30, IconShape::Square);
+                    cache.warm("icon", 30, IconClip::Square);
                 }
             };
             request(&mut cache);
@@ -385,7 +396,7 @@ mod tests {
             y,
             size,
             opacity: 1.0,
-            shape: IconShape::Square,
+            shape: IconClip::Square,
         }
     }
 
@@ -395,7 +406,7 @@ mod tests {
             path.to_owned(),
             Variant {
                 size,
-                shape: IconShape::Square,
+                shape: IconClip::Square,
                 tint: None,
             },
             render(path, size),
@@ -408,7 +419,7 @@ mod tests {
             path.to_owned(),
             Variant {
                 size,
-                shape: IconShape::Square,
+                shape: IconClip::Square,
                 tint: Some(color),
             },
             render_glyph(path, size, color),
@@ -444,7 +455,7 @@ mod tests {
     fn a_circle_icon_clips_the_box_corners() {
         let path = red_png("wayrun-icon-circle.png");
         let mut icon = render(path.to_str().unwrap(), 30).unwrap();
-        clip(&mut icon, IconShape::Circle);
+        clip(&mut icon, IconClip::Circle);
 
         assert_eq!(icon.pixel(15, 15).unwrap().alpha(), 255, "the centre stays");
         assert_eq!(icon.pixel(0, 0).unwrap().alpha(), 0, "a corner is clipped");
@@ -553,7 +564,7 @@ mod tests {
             key.variant,
             Variant {
                 size: 30,
-                shape: IconShape::Square,
+                shape: IconClip::Square,
                 tint: None
             }
         );
@@ -617,7 +628,6 @@ mod tests {
     #[test]
     fn every_bundled_glyph_renders() {
         let (mut cache, _queued) = test_cache();
-        let mut checked = 0;
         for (name, _) in builtin::GLYPHS {
             let path = format!("builtin:{name}");
             let mut target = Pixmap::new(64, 64).unwrap();
@@ -627,12 +637,6 @@ mod tests {
                 target.pixels().iter().any(|p| p.alpha() > 0),
                 "{path} rendered empty"
             );
-            checked += 1;
         }
-        assert_eq!(
-            checked,
-            wayrun_core::wire::BUILTIN_GLYPHS.len(),
-            "the compiled table and the wire vocabulary agree"
-        );
     }
 }

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use tiny_skia::Pixmap;
-use wayrun_core::wire::IconShape;
 
+use super::IconClip;
 use super::render::intrinsic_size;
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -13,7 +13,7 @@ const MAX_ASPECTS: usize = 128;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) struct Variant {
     pub size: u32,
-    pub shape: IconShape,
+    pub shape: IconClip,
     pub tint: Option<[u8; 3]>,
 }
 

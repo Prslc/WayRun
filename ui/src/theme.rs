@@ -1,6 +1,5 @@
 use crate::config::{ColorOverrides, Mode, SurfaceOverride, SurfaceOverrides};
 use crate::geom::HAIRLINE_W;
-use wayrun_core::wire::ThemeConfig;
 
 /// The three base roles every surface derives from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,29 +20,6 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Field-by-field: a missing or unparseable entry keeps the fallback.
-    pub fn from_config(config: &ThemeConfig) -> Self {
-        let fallback = Self::default();
-
-        Self {
-            primary: config
-                .primary
-                .as_deref()
-                .and_then(parse_hex)
-                .unwrap_or(fallback.primary),
-            fg: config
-                .fg
-                .as_deref()
-                .and_then(parse_hex)
-                .unwrap_or(fallback.fg),
-            container: config
-                .container
-                .as_deref()
-                .and_then(parse_hex)
-                .unwrap_or(fallback.container),
-        }
-    }
-
     /// The system theme with `theme.toml`'s per-field overrides on top; a key
     /// the file does not set keeps tracking the system.
     pub fn overlay(system: Self, colors: &ColorOverrides) -> Self {
@@ -216,23 +192,6 @@ pub fn parse_color(spec: &str) -> Option<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wayrun_core::wire::ThemeConfig;
-
-    #[test]
-    fn parses_hex_and_falls_back() {
-        let config = ThemeConfig {
-            mode: None,
-            primary: Some("#7aa2f7".into()),
-            on_primary: None,
-            bg: None,
-            fg: Some("nonsense".into()),
-            container: None,
-        };
-        let theme = Theme::from_config(&config);
-        assert_eq!(theme.primary, [0x7a, 0xa2, 0xf7]);
-        assert_eq!(theme.fg, Theme::default().fg);
-        assert_eq!(theme.container, Theme::default().container);
-    }
 
     #[test]
     fn non_ascii_values_do_not_panic() {

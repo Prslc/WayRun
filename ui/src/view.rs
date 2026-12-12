@@ -1,9 +1,8 @@
 use std::time::Instant;
 
-use wayrun_core::wire::{ActionItem, ResultItem};
-
 use crate::config::FontConfig;
-use crate::geom::{AA_PAD, Layout, Rect};
+use crate::geom::{AA_PAD, Layout, MAX_ROWS, Rect};
+use crate::icons::IconClip;
 use crate::present::RowMotion;
 use crate::theme::{Surfaces, Theme};
 
@@ -17,11 +16,63 @@ pub struct FieldView<'a> {
     pub caret_visible: bool,
 }
 
-/// The result list, in its fixed window.
+#[derive(Clone, Copy, Default)]
+pub struct RowView<'a> {
+    pub title: &'a str,
+    pub summary: Option<&'a str>,
+    pub icon: Option<&'a str>,
+    pub icon_clip: IconClip,
+    pub expand: bool,
+}
+
+/// Only visible rows are projected. Indices still refer to the full list so
+/// selection, motion and hover agree when the window scrolls.
+#[derive(Default)]
+pub struct RowWindow<'a> {
+    first: usize,
+    len: usize,
+    rows: [RowView<'a>; MAX_ROWS],
+}
+
+impl<'a> RowWindow<'a> {
+    pub fn new<T>(
+        items: &'a [T],
+        first: usize,
+        layout: &Layout,
+        project: impl Fn(&'a T) -> RowView<'a>,
+    ) -> Self {
+        let len = items
+            .len()
+            .saturating_sub(first)
+            .min(layout.max_rows)
+            .min(MAX_ROWS);
+        let mut rows = [RowView::default(); MAX_ROWS];
+        for (offset, row) in rows[..len].iter_mut().enumerate() {
+            *row = project(&items[first + offset]);
+        }
+        Self { first, len, rows }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (usize, RowView<'a>)> + '_ {
+        self.rows[..self.len]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(offset, row)| (self.first + offset, row))
+    }
+
+    pub(crate) fn first(&self) -> usize {
+        self.first
+    }
+}
+
 pub struct ListView<'a> {
-    pub rows: &'a [ResultItem],
+    pub rows: RowWindow<'a>,
     pub motion: &'a [Option<RowMotion>],
-    pub first: usize,
     pub selected: usize,
     pub hovered: Option<usize>,
     /// The selected row's split-view payload, when there is one.
@@ -38,8 +89,7 @@ pub enum PreviewView<'a> {
 
 /// The action panel that replaces the list.
 pub struct PanelView<'a> {
-    pub actions: &'a [ActionItem],
-    pub first: usize,
+    pub actions: RowWindow<'a>,
     pub selected: usize,
     pub hovered: Option<usize>,
     /// The entry the row's `Enter` runs, dotted.
@@ -99,23 +149,13 @@ impl Frame<'_> {
             .layout
             .card_rect(self.surface, self.card_h.max(self.content_h));
         if let Body::List(list) = &self.body {
-            let visible = self
-                .layout
-                .max_rows
-                .min(list.rows.len().saturating_sub(list.first));
-            for (index, motion) in list
-                .motion
-                .iter()
-                .enumerate()
-                .skip(list.first)
-                .take(visible)
-            {
-                if let Some(motion) = motion {
+            for (index, _) in list.rows.iter() {
+                if let Some(Some(motion)) = list.motion.get(index) {
                     let mut row = self.layout.row_rect(
                         self.surface,
                         list.preview.is_some(),
                         index,
-                        list.first,
+                        list.rows.first(),
                     );
                     row.y += motion.sample(now).1;
                     paint = paint.union(row);
@@ -200,13 +240,37 @@ pub(crate) fn test_frame(surface: (u32, u32)) -> Frame<'static> {
             caret_visible: true,
         },
         body: Body::List(ListView {
-            rows: &[],
+            rows: RowWindow::default(),
             motion: &[],
-            first: 0,
             selected: 0,
             hovered: None,
             preview: None,
         }),
         footer: FooterView::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_visible_items_are_projected_even_when_the_list_shrinks() {
+        let layout = Layout {
+            max_rows: 2,
+            ..Layout::default()
+        };
+        let items = [None, Some("a"), Some("b"), None];
+        let project = |item: &Option<&'static str>| RowView {
+            title: item.expect("outside the window"),
+            ..RowView::default()
+        };
+        let rows = RowWindow::new(&items, 1, &layout, project);
+        let mut visible = rows.iter().map(|(index, row)| (index, row.title));
+        assert_eq!(visible.next(), Some((1, "a")));
+        assert_eq!(visible.next(), Some((2, "b")));
+        assert_eq!(visible.next(), None);
+        assert!(RowWindow::new(&items[..1], 2, &layout, project).is_empty());
+        assert!(RowWindow::new(&[], 0, &layout, project).is_empty());
     }
 }

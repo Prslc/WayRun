@@ -1,9 +1,9 @@
-use wayrun_core::wire::BUILTIN_FALLBACK;
+pub const FALLBACK_GLYPH: &str = "app";
 
 /// The glyphs compiled in from `assets/icons/`, keyed by the bare name a
 /// `builtin:` spec carries; the NOTICE sits beside them.
 pub(super) const GLYPHS: &[(&str, &[u8])] = &[
-    ("app", include_bytes!("../../assets/icons/app.svg")),
+    (FALLBACK_GLYPH, include_bytes!("../../assets/icons/app.svg")),
     (
         "calculator",
         include_bytes!("../../assets/icons/calculator.svg"),
@@ -27,16 +27,14 @@ pub(super) const GLYPHS: &[(&str, &[u8])] = &[
 /// The bytes for `name`, falling back to the app glyph so every row draws one.
 pub(super) fn glyph(name: &str) -> &'static [u8] {
     let bytes = |name: &str| GLYPHS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b);
-    let app = BUILTIN_FALLBACK
-        .strip_prefix("builtin:")
-        .unwrap_or(BUILTIN_FALLBACK);
-    bytes(name).or_else(|| bytes(app)).unwrap_or_default()
+    bytes(name)
+        .or_else(|| bytes(FALLBACK_GLYPH))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use std::str::from_utf8;
-    use wayrun_core::wire::BUILTIN_GLYPHS;
 
     use super::*;
 
@@ -54,16 +52,6 @@ mod tests {
     #[test]
     fn an_unknown_name_falls_back_to_the_app_glyph() {
         assert_eq!(glyph("definitely-not-a-glyph"), glyph("app"));
-    }
-
-    #[test]
-    fn every_wire_glyph_has_bytes() {
-        for name in BUILTIN_GLYPHS {
-            assert!(
-                GLYPHS.iter().any(|(n, _)| n == name),
-                "{name} has no compiled bytes"
-            );
-        }
     }
 
     #[test]
