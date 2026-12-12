@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use memmap2::Mmap;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use self::builder::build;
 use self::format::{Index, exclude_hash, layout_ok, u32_at};
 use self::scan::search_in;
 use self::update::{changed_dirs, patch, worth_patching};
-use crate::system::fs::trim_allocator;
+use crate::config::Files;
+use crate::system::fs::{StagedWrite, create_dir_private, trim_allocator};
 use crate::wire::ResultItem;
 
 /// Records kept; beyond it the build stops and reports that on stderr.
@@ -38,21 +39,83 @@ struct State {
     /// can never be held without its idle clock.
     live: Option<(Arc<Mmap>, Instant)>,
     last_check: Option<Instant>,
-    /// A sweep's verdict for one image: the file's `(mtime_ns, size)` and the
-    /// directories it found moved, so the refresh it triggers sweeps nothing twice.
-    swept: Option<(i64, u64, Vec<u32>)>,
-    /// Set by [`discard`] once it has unlinked the cache and cleared before any
-    /// write: while it holds, no cache file is on disk, so unlinks can be skipped.
+    files: Option<Files>,
+    has_owner: bool,
+    generation: u64,
     clean: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    live: None,
-    last_check: None,
-    swept: None,
-    // a previous process may have left cache files behind
-    clean: false,
-});
+impl State {
+    const fn new() -> Self {
+        Self {
+            live: None,
+            last_check: None,
+            files: None,
+            has_owner: false,
+            generation: 0,
+            clean: false,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.has_owner && self.files.as_ref().is_some_and(|files| files.index)
+    }
+
+    fn invalidate(&mut self) {
+        self.generation += 1;
+        self.live = None;
+        self.last_check = None;
+    }
+
+    fn set_files(&mut self, files: &Files, path: Option<&Path>) {
+        if self.files.as_ref() != Some(files) {
+            self.files = Some(files.clone());
+            self.invalidate();
+        }
+        self.remove_disabled_cache(path);
+    }
+
+    fn set_owner(&mut self, has_owner: bool, path: Option<&Path>) {
+        if self.has_owner != has_owner {
+            self.has_owner = has_owner;
+            self.invalidate();
+        }
+        self.remove_disabled_cache(path);
+    }
+
+    fn remove_disabled_cache(&mut self, path: Option<&Path>) {
+        if self.enabled() || self.clean {
+            return;
+        }
+        if let Some(path) = path {
+            self.clean = match fs::remove_file(path) {
+                Ok(()) => true,
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            };
+        }
+    }
+
+    fn current(&self, generation: u64) -> bool {
+        self.generation == generation && self.enabled()
+    }
+
+    fn publish(
+        &mut self,
+        generation: u64,
+        map: Arc<Mmap>,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if !self.current(generation) {
+            return Ok(false);
+        }
+        commit()?;
+        self.clean = false;
+        self.live = Some((map, Instant::now()));
+        Ok(true)
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State::new());
 static BUILDING: AtomicBool = AtomicBool::new(false);
 static REAPER: OnceLock<()> = OnceLock::new();
 /// Wakes the reaper when an index is stored; it parks on this while nothing is
@@ -70,6 +133,7 @@ pub fn search(
     query_lower: &str,
     want_dir: bool,
     name_only: bool,
+    cancelled: &AtomicBool,
 ) -> Option<Vec<ResultItem>> {
     let map = {
         let mut state = lock();
@@ -78,24 +142,23 @@ pub fn search(
         Arc::clone(map)
     };
     let index = Index::parse(&map[..], home)?;
-    Some(search_in(&index, query_lower, want_dir, name_only))
+    Some(search_in(
+        &index,
+        query_lower,
+        want_dir,
+        name_only,
+        cancelled,
+    ))
 }
 
-/// Called by every `f`/`d` search: drops the cache when the setting is off, else
-/// puts an index in place for it unless the sweep finds the home changed.
-pub async fn ensure() {
-    if !crate::config::get().files.index {
-        discard();
-        return;
-    }
-    if REAPER.set(()).is_ok() {
-        tokio::spawn(reaper());
-    }
-    let Ok(home) = crate::system::fs::get_home() else {
-        return;
-    };
-    let (recheck, mapped) = {
+/// Prepare the index for a query that needs to scan it.
+pub async fn ensure(home: &Path) {
+    let (recheck, mapped, job) = {
         let mut state = lock();
+        if !state.enabled() {
+            state.remove_disabled_cache(path().as_deref());
+            return;
+        }
         let now = Instant::now();
         let checked = state
             .last_check
@@ -103,29 +166,42 @@ pub async fn ensure() {
         if checked && state.live.is_some() {
             return;
         }
+        let Some(path) = path() else { return };
+        let Some(guard) = BuildGuard::start() else {
+            return;
+        };
         // remember the attempt, not the success, so a failure waits a TTL too
         if !checked {
             state.last_check = Some(now);
         }
-        (!checked, state.live.is_some())
+        let job = Job {
+            generation: state.generation,
+            path,
+            exclude: state
+                .files
+                .as_ref()
+                .expect("the index is enabled")
+                .exclude
+                .clone(),
+            _guard: guard,
+        };
+        (!checked, state.live.is_some(), job)
     };
+    if REAPER.set(()).is_ok() {
+        tokio::spawn(reaper());
+    }
+    let home = home.to_path_buf();
     if !recheck {
         // no sweep is due, so this is a plain remap: bounded work this search
         // can wait for instead of answering from the walk
-        let _ = tokio::task::spawn_blocking(move || remap(&home)).await;
+        let _ = tokio::task::spawn_blocking(move || remap(&home, job)).await;
     } else if mapped {
         // the mapped index answers this search while the sweep re-checks it
-        tokio::task::spawn_blocking(move || refresh(&home));
+        tokio::task::spawn_blocking(move || refresh(&home, job, None));
     } else {
-        // nothing to answer from: the sweep's verdict decides, and only a
-        // changed home leaves the walk to answer while `refresh` writes behind it
-        let fallback = home.clone();
-        let loaded = tokio::task::spawn_blocking(move || validate(&home))
-            .await
-            .unwrap_or(false);
-        if !loaded {
-            tokio::task::spawn_blocking(move || refresh(&fallback));
-        }
+        let (ready, checked) = oneshot::channel();
+        tokio::task::spawn_blocking(move || refresh(&home, job, Some(ready)));
+        let _ = checked.await;
     }
 }
 
@@ -135,52 +211,15 @@ pub fn owns(plugin_id: &str) -> bool {
 
 /// Keep the cache only while the index has an owner; the registry calls this on
 /// every rebuild, including the plugins.toml watcher's.
-pub fn sync_enabled(enabled: bool) {
-    if !enabled {
-        discard();
-    }
+pub fn sync_enabled(has_owner: bool) {
+    let config = crate::config::get();
+    let mut state = lock();
+    state.files.get_or_insert_with(|| config.files.clone());
+    state.set_owner(has_owner, path().as_deref());
 }
 
-/// Drop the refresh clock, so an edited `exclude` list applies on the next
-/// `f`/`d` search instead of waiting out [`REFRESH_TTL`]; the registry calls it.
-pub fn settings_changed() {
-    lock().last_check = None;
-}
-
-/// Hand a mapped index to the queries; the idle clock starts now, so a map that
-/// is stored but never searched still gets unmapped.
-fn store(map: Mmap) {
-    {
-        let mut state = lock();
-        state.live = Some((Arc::new(map), Instant::now()));
-        state.swept = None;
-    }
-    // the reaper may be parked with nothing to watch
-    WAKE.notify_one();
-}
-
-/// Unmap and delete the cache; idempotent, and the deletion itself runs once
-/// per write — with indexing off this is called on every search.
-pub fn discard() {
-    let already_clean = {
-        let mut state = lock();
-        state.live = None;
-        // re-enabling must rebuild at once, not wait out the refresh TTL
-        state.last_check = None;
-        state.swept = None;
-        let clean = state.clean;
-        state.clean = true;
-        clean
-    };
-    if already_clean {
-        return;
-    }
-    let Some(path) = path() else {
-        return;
-    };
-    let _ = fs::remove_file(&path);
-    // Only this process's staging file; another core's is its own business.
-    let _ = fs::remove_file(crate::system::fs::tmp_path(&path));
+pub fn sync_files(files: &Files) {
+    lock().set_files(files, path().as_deref());
 }
 
 /// Unmap an index nothing has used for [`IDLE`], so an idle launcher holds no
@@ -218,8 +257,23 @@ async fn reaper() {
     }
 }
 
-/// Reset [`BUILDING`] on every exit path out of [`refresh`].
+struct Job {
+    generation: u64,
+    path: PathBuf,
+    exclude: Vec<String>,
+    _guard: BuildGuard,
+}
+
 struct BuildGuard;
+
+impl BuildGuard {
+    fn start() -> Option<Self> {
+        if BUILDING.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self)
+    }
+}
 
 impl Drop for BuildGuard {
     fn drop(&mut self) {
@@ -229,8 +283,13 @@ impl Drop for BuildGuard {
 
 /// The cached image for `home` plus the directories whose mtime moved with it;
 /// `None` when it cannot serve queries. Only a due [`REFRESH_TTL`] check sweeps.
-fn load_swept(home: &Path, exclude: &[String], sweep: bool) -> Option<(Mmap, Vec<u32>)> {
-    let map = load()?;
+fn load_swept(
+    path: &Path,
+    home: &Path,
+    exclude: &[String],
+    sweep: bool,
+) -> Option<(Arc<Mmap>, Vec<u32>)> {
+    let map = load(path)?;
     let index = Index::parse(&map[..], home)?;
     if !layout_ok(&index) || index.exclude_hash != exclude_hash(exclude) {
         return None;
@@ -240,97 +299,60 @@ fn load_swept(home: &Path, exclude: &[String], sweep: bool) -> Option<(Mmap, Vec
     } else {
         Vec::new()
     };
-    Some((map, moved))
+    Some((Arc::new(map), moved))
 }
 
 /// Hand a loaded image to the queries and report it the way a build reports
 /// itself, so tools waiting on either line are not left hanging.
-fn store_loaded(map: Mmap) {
+fn store_loaded(job: &Job, map: Arc<Mmap>) {
     let dirs = u32_at(&map[..], 8);
     let files = u32_at(&map[..], 12);
     let mb = map.len() / 1_000_000;
-    store(map);
-    eprintln!("wayrun: file index {dirs} dirs, {files} files, {mb}MB (loaded)");
+    if lock()
+        .publish(job.generation, map, || Ok(()))
+        .unwrap_or(false)
+    {
+        WAKE.notify_one();
+        eprintln!("wayrun: file index {dirs} dirs, {files} files, {mb}MB (loaded)");
+    }
 }
 
 /// Map the cache for a search whose sweep is not due: a cache that will not load
 /// leaves the walk to answer this search and the next due sweep to repair it.
-fn remap(home: &Path) {
-    if BUILDING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let _guard = BuildGuard;
-
-    let config = crate::config::get();
-    if let Some((map, _)) = load_swept(home, &config.files.exclude, false) {
-        store_loaded(map);
+fn remap(home: &Path, job: Job) {
+    if let Some((map, _)) = load_swept(&job.path, home, &job.exclude, false) {
+        store_loaded(&job, map);
     }
 }
 
-/// Run the due sweep for a search with nothing mapped: `true` when every
-/// directory still matches, so the index answers; `false` leaves it to `refresh`.
-fn validate(home: &Path) -> bool {
-    if BUILDING.swap(true, Ordering::AcqRel) {
-        return false;
-    }
-    let _guard = BuildGuard;
-
-    let config = crate::config::get();
-    let exclude = &config.files.exclude;
-    match load_swept(home, exclude, true) {
-        // The stale image answers this query too: the already-mapped case takes
-        // the same trade, and a dead row lives only as long as the patch (~0.1s).
-        Some((map, moved)) if !moved.is_empty() => {
-            if let Some((mtime, size)) = image_id() {
-                lock().swept = Some((mtime, size, moved));
-            }
-            store_loaded(map);
-            false
-        }
-        Some((map, _)) => {
-            store_loaded(map);
-            true
-        }
-        None => false,
-    }
-}
-
-/// Sweep the cache and write the next image: a patch of the moved listings when
-/// that is cheaper than a walk, a full walk otherwise.
-fn refresh(home: &Path) {
-    if BUILDING.swap(true, Ordering::AcqRel) {
+/// A cold query waits for the sweep to publish a usable image before the rebuild.
+fn refresh(home: &Path, job: Job, cold_query: Option<oneshot::Sender<()>>) {
+    if !lock().current(job.generation) {
         return;
     }
-    let _guard = BuildGuard;
-    let config = crate::config::get();
-    let exclude = &config.files.exclude;
+    let exclude = &job.exclude;
 
-    // The sweep that decided this refresh is reused when it still describes the
-    // image on disk: sweeping every directory twice costs as much as the patch.
-    let swept = lock()
-        .swept
-        .take()
-        .filter(|(mtime, size, _)| image_id() == Some((*mtime, *size)));
-    let loaded = load_swept(home, exclude, swept.is_none());
-    let loaded = match (swept, loaded) {
-        (Some((_, _, moved)), Some((map, _))) => Some((map, moved)),
-        // the image went away under the verdict, so there is nothing to patch
-        (Some(_), None) => None,
-        (None, loaded) => loaded,
-    };
-
-    let patched = match loaded {
-        Some((map, moved)) if moved.is_empty() => {
-            store_loaded(map);
+    let loaded = load_swept(&job.path, home, exclude, true);
+    if let Some((map, moved)) = &loaded {
+        if moved.is_empty() || cold_query.is_some() {
+            store_loaded(&job, Arc::clone(map));
+        }
+        if moved.is_empty() {
             return;
         }
-        Some((map, moved)) => Index::parse(&map[..], home).and_then(|index| {
-            worth_patching(&index, &moved)
-                .then(|| patch(&index, &moved, exclude, MAX_ENTRIES))
-                .flatten()
-        }),
-        None => None,
-    };
+    }
+    // The query can now use the published mapping or fall back to the shallow walk.
+    drop(cold_query);
+    if !lock().current(job.generation) {
+        return;
+    }
+
+    let patched = loaded.and_then(|(map, moved)| {
+        let index = Index::parse(&map[..], home)?;
+        worth_patching(&index, &moved)
+            .then(|| patch(&index, &moved, exclude, MAX_ENTRIES))
+            .flatten()
+    });
 
     let started = Instant::now();
     let (tables, patched) = match patched {
@@ -343,30 +365,24 @@ fn refresh(home: &Path) {
             (tables, false)
         }
     };
-    if !crate::config::get().files.index {
-        return; // indexing was turned off while this ran
-    }
-    let Some(path) = path() else {
+    if !lock().current(job.generation) {
         return;
-    };
-    // a cache file, or its `.tmp`, may exist from here on
-    lock().clean = false;
+    }
     // the image streams to the file: materialising 30+ MB to hand to one
     // `write_all` would hold both copies at the peak
     let mut shape = (0u32, 0u32, 0usize);
-    let write = crate::system::fs::write_atomic_with(&path, |file| {
+    let write = write_index(&job, home, |file| {
         let mut buf = io::BufWriter::new(file);
         shape = tables.write_into(home, exclude, &mut buf)?;
         buf.flush()
     });
-    if let Err(err) = write {
-        eprintln!("wayrun: file index write failed: {err}");
-        return;
-    }
-    // the map only reaches the queries if the image it came from can be
-    // walked: the load gate is the one gate for that
-    if let Some((map, _)) = load_swept(home, exclude, false) {
-        store(map);
+    match write {
+        Ok(true) => WAKE.notify_one(),
+        Ok(false) => return,
+        Err(err) => {
+            eprintln!("wayrun: file index write failed: {err}");
+            return;
+        }
     }
 
     let (dir_count, file_count, len) = shape;
@@ -388,13 +404,27 @@ fn refresh(home: &Path) {
     trim_allocator();
 }
 
-/// `$HOME`, `$XDG_CACHE_HOME/wayrun/file-index.bin`.
-fn path() -> Option<PathBuf> {
-    Some(crate::system::fs::cache_dir()?.join("file-index.bin"))
+fn write_index(
+    job: &Job,
+    home: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<bool> {
+    if let Some(dir) = job.path.parent() {
+        create_dir_private(dir)?;
+    }
+    let staged = StagedWrite::write(&job.path, write)?;
+    let (map, _) = load_swept(staged.path(), home, &job.exclude, false)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid staged file index"))?;
+    lock().publish(job.generation, map, || staged.commit())
 }
 
-fn load() -> Option<Mmap> {
-    let file = fs::File::open(path()?).ok()?;
+/// `$HOME`, `$XDG_CACHE_HOME/wayrun/file-index.bin`.
+fn path() -> Option<PathBuf> {
+    Some(crate::system::fs::cache_root()?.join("file-index.bin"))
+}
+
+fn load(path: &Path) -> Option<Mmap> {
+    let file = fs::File::open(path).ok()?;
     // SAFETY: the cache is only ever replaced by an atomic rename, never
     // written in place or truncated, so the mapping stays valid.
     unsafe { Mmap::map(&file).ok() }
@@ -412,13 +442,6 @@ fn mtime_of(meta: &fs::Metadata) -> Option<i64> {
     }
 }
 
-/// The cache image's identity, `(mtime_ns, size)`. It is replaced only by an
-/// atomic rename, so a sweep's verdict can be tied to the image it came from.
-fn image_id() -> Option<(i64, u64)> {
-    let meta = fs::metadata(path()?).ok()?;
-    Some((mtime_of(&meta)?, meta.len()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +451,97 @@ mod tests {
         assert!(owns("file-search"));
         assert!(owns("path-search"));
         assert!(!owns("app-search"));
+    }
+
+    #[test]
+    fn disabling_indexing_rejects_a_staged_write_and_a_pending_remap() {
+        for disable_owner in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("file-index.bin");
+            let files = Files::default();
+            let mut state = State::new();
+            state.set_files(&files, None);
+            state.set_owner(true, Some(&path));
+            let generation = state.generation;
+            let stage =
+                |bytes: &[u8]| StagedWrite::write(&path, |file| file.write_all(bytes)).unwrap();
+
+            let initial = stage(b"initial");
+            let map = Arc::new(load(initial.path()).unwrap());
+            assert!(
+                state
+                    .publish(generation, Arc::clone(&map), || initial.commit())
+                    .unwrap()
+            );
+            state.last_check = Some(Instant::now());
+            let refresh = stage(b"outdated");
+            let temporary = refresh.path().to_path_buf();
+            let new_map = Arc::new(load(&temporary).unwrap());
+
+            if disable_owner {
+                state.set_owner(false, Some(&path));
+            } else {
+                state.set_files(
+                    &Files {
+                        index: false,
+                        ..files.clone()
+                    },
+                    Some(&path),
+                );
+            }
+            assert!(!path.exists());
+            assert!(state.live.is_none());
+            assert!(state.last_check.is_none());
+            assert!(!state.publish(generation, map, || Ok(())).unwrap());
+
+            state.set_files(&files, Some(&path));
+            state.set_owner(true, Some(&path));
+            assert!(
+                !state
+                    .publish(generation, new_map, || refresh.commit())
+                    .unwrap()
+            );
+            assert!(!path.exists());
+            assert!(!temporary.exists());
+            assert!(state.live.is_none());
+
+            let next = stage(b"current");
+            let map = Arc::new(load(next.path()).unwrap());
+            assert!(
+                state
+                    .publish(state.generation, map, || next.commit())
+                    .unwrap()
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"current");
+        }
+    }
+
+    #[test]
+    fn changing_exclusions_invalidates_a_refresh_even_if_the_previous_value_returns() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file-index.bin");
+        let files = Files::default();
+        let mut state = State::new();
+        state.set_files(&files, None);
+        state.set_owner(true, Some(&path));
+        let generation = state.generation;
+
+        let staged = StagedWrite::write(&path, |file| file.write_all(b"outdated")).unwrap();
+        let temporary = staged.path().to_path_buf();
+        let map = Arc::new(load(&temporary).unwrap());
+        state.set_files(
+            &Files {
+                exclude: vec!["new-exclusion".to_string()],
+                ..files.clone()
+            },
+            Some(&path),
+        );
+        state.set_files(&files, Some(&path));
+
+        assert!(!state.publish(generation, map, || staged.commit()).unwrap());
+        assert!(!path.exists());
+        assert!(!temporary.exists());
+        assert!(state.live.is_none());
+        assert!(state.last_check.is_none());
     }
 }

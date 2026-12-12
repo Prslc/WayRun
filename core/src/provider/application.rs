@@ -267,9 +267,9 @@ impl AppSearch {
         Self {
             meta: Meta {
                 id: "app-search".into(),
-                name: t!("plugin.app.name"),
+                name: t!("plugin.app.name").to_string(),
                 icon: "builtin:app".into(),
-                ready: t!("plugin.app.ready"),
+                ready: t!("plugin.app.ready").to_string(),
             },
         }
     }

@@ -69,7 +69,7 @@ fn text_area(field: Rect) -> (f32, f32) {
 /// The field's placeholder, translated once: it is drawn every frame while empty.
 fn placeholder_text() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| t!("field.placeholder"))
+    TEXT.get_or_init(|| t!("field.placeholder").to_string())
 }
 
 /// How far the query has to be scrolled left for a caret at `caret_x` to stay

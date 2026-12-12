@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use gio::prelude::FileExt;
@@ -62,17 +63,8 @@ macro_rules! search_plugin {
                 query: &str,
                 _full: &str,
             ) -> Pin<Box<dyn Future<Output = Result<Vec<ResultItem>>> + Send + '_>> {
-                // Keep the query's case: a path query is stat'd against the real
-                // filesystem, where case matters.
-                let query = query.to_string();
-                Box::pin(async move {
-                    index::ensure().await;
-                    Ok(
-                        tokio::task::spawn_blocking(move || do_search(&query, $dirs, $by_name))
-                            .await
-                            .unwrap_or_default(),
-                    )
-                })
+                let query = query.trim().to_owned();
+                Box::pin(async move { Ok(search_files(query, $dirs, $by_name).await) })
             }
 
             fn actions(&self, item: &ResultItem) -> Vec<ActionItem> {
@@ -105,7 +97,7 @@ pub(super) fn file_actions(item: &ResultItem) -> Vec<ActionItem> {
     };
     let mut actions = vec![
         ActionItem {
-            title: t!("action.terminal"),
+            title: t!("action.terminal").to_string(),
             action: Some(Action::Terminal { uri: uri.clone() }),
             children: Vec::new(),
             icon: Some("builtin:terminal".to_string()),
@@ -114,7 +106,7 @@ pub(super) fn file_actions(item: &ResultItem) -> Vec<ActionItem> {
             default: false,
         },
         ActionItem {
-            title: t!("action.reveal"),
+            title: t!("action.reveal").to_string(),
             action: Some(Action::Reveal { uri: uri.clone() }),
             children: Vec::new(),
             icon: Some("builtin:reveal".to_string()),
@@ -123,7 +115,7 @@ pub(super) fn file_actions(item: &ResultItem) -> Vec<ActionItem> {
             default: false,
         },
         ActionItem {
-            title: t!("action.copy_path"),
+            title: t!("action.copy_path").to_string(),
             action: Some(Action::Copy {
                 text: path.to_string_lossy().into_owned(),
             }),
@@ -163,7 +155,7 @@ fn open_with_actions(uri: &str, handlers: Arc<[Handler]>) -> Vec<ActionItem> {
         })
         .collect();
     vec![ActionItem {
-        title: t!("action.open_with"),
+        title: t!("action.open_with").to_string(),
         action: None,
         children,
         icon: Some("builtin:app".to_string()),
@@ -176,20 +168,20 @@ fn open_with_actions(uri: &str, handlers: Arc<[Handler]>) -> Vec<ActionItem> {
 search_plugin!(
     FileSearch,
     "file-search",
-    t!("plugin.file.name"),
+    t!("plugin.file.name").to_string(),
     "builtin:file",
     true,
     false,
-    t!("plugin.file.ready")
+    t!("plugin.file.ready").to_string()
 );
 search_plugin!(
     PathSearch,
     "path-search",
-    t!("plugin.directory.name"),
+    t!("plugin.directory.name").to_string(),
     "builtin:folder",
     false,
     true,
-    t!("plugin.directory.ready")
+    t!("plugin.directory.ready").to_string()
 );
 
 /// One walked or stat'd path as a result row. GLib builds the URI, because raw
@@ -321,40 +313,69 @@ fn path_rows_in(query: &str, home: &Path) -> Vec<PathHit> {
         .collect()
 }
 
-/// `want_dir` keeps `f` to files and `d` to directories, so the two providers stay
-/// complementary; `by_name` is `f`'s name-only match; a path query matches the path.
-fn do_search(query: &str, want_dir: bool, by_name: bool) -> Vec<ResultItem> {
-    let query = query.trim();
-    if query.is_empty() {
-        return vec![];
-    }
+struct CancelOnDrop(Arc<AtomicBool>);
 
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn search_files(query: String, want_dir: bool, by_name: bool) -> Vec<ResultItem> {
+    if query.is_empty() {
+        return Vec::new();
+    }
     let Ok(home) = get_home() else {
-        return vec![];
+        return Vec::new();
+    };
+    let path_mode = is_path_query(&query);
+    let (home, query) = if path_mode {
+        let Ok((home, query, exact)) = tokio::task::spawn_blocking(move || {
+            let exact = exact_path(&query, &home).and_then(|path| path_item(&path, want_dir));
+            (home, query, exact)
+        })
+        .await
+        else {
+            return Vec::new();
+        };
+        if let Some(exact) = exact {
+            return vec![exact];
+        }
+        (home, query)
+    } else {
+        (home, query)
     };
 
-    // An existing path is the answer itself, outside the walk's depth and
-    // roots; an absolute path may point anywhere, a relative one stays home.
-    if let Some(path) = exact_path(query, &home)
-        && let Some(item) = path_item(&path, want_dir)
-    {
-        return vec![item];
-    }
+    index::ensure(&home).await;
+    let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+    let cancelled = Arc::clone(&cancel.0);
+    tokio::task::spawn_blocking(move || {
+        search_index_or_walk(&home, &query, want_dir, by_name && !path_mode, &cancelled)
+    })
+    .await
+    .unwrap_or_default()
+}
 
-    let path_mode = is_path_query(query);
-    let name_only = by_name && !path_mode;
+fn search_index_or_walk(
+    home: &Path,
+    query: &str,
+    want_dir: bool,
+    name_only: bool,
+    cancelled: &AtomicBool,
+) -> Vec<ResultItem> {
     let query_lower = query.to_lowercase();
 
-    if let Some(items) = index::search(&home, &query_lower, want_dir, name_only) {
+    if let Some(items) = index::search(home, &query_lower, want_dir, name_only, cancelled) {
         return items;
     }
 
     quick_search(
-        &home,
+        home,
         &query_lower,
         want_dir,
         name_only,
         &crate::config::get().files,
+        cancelled,
     )
 }
 
@@ -529,10 +550,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn empty_query_matches_nothing() {
-        assert!(do_search("", false, true).is_empty());
-        assert!(do_search("", true, false).is_empty());
+    #[tokio::test]
+    async fn empty_query_matches_nothing() {
+        assert!(FileSearch::new().search("", "").await.unwrap().is_empty());
+        assert!(
+            PathSearch::new()
+                .search("  ", "  ")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

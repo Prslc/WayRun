@@ -2,6 +2,7 @@ pub mod application;
 pub mod calculator;
 pub mod external;
 pub mod file;
+mod host;
 pub mod path;
 pub(crate) mod resident;
 pub mod runner;

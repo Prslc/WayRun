@@ -273,11 +273,10 @@ pub fn launch(desktop_id: &str, action_id: &str) -> bool {
         crate::system::executor::run_in_terminal_in(
             &crate::system::executor::shell_join(&argv),
             dir,
-        );
+        )
     } else {
-        crate::system::executor::execute_argv(&argv, dir);
+        crate::system::executor::execute_argv(&argv, dir)
     }
-    true
 }
 
 /// Whether GLib accepted the entry and was asked to launch the action; the call

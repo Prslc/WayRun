@@ -6,7 +6,7 @@ use rust_i18n::t;
 use crate::geom;
 use crate::text::Shaped;
 use crate::theme::tint;
-use crate::view::Frame;
+use crate::view::{BackendIssue, Frame};
 
 use crate::geom::Rect;
 
@@ -52,15 +52,26 @@ struct Hints {
 fn hints() -> &'static Hints {
     static HINTS: OnceLock<Hints> = OnceLock::new();
     HINTS.get_or_init(|| {
-        let run = || hint("⏎", t!("footer.run"));
-        let back = || hint("Esc", t!("footer.back"));
+        let run = || hint("⏎", t!("footer.run").to_string());
+        let back = || hint("Esc", t!("footer.back").to_string());
         Hints {
             panel: vec![run(), back()],
-            panel_default: vec![run(), hint("Alt⏎", t!("footer.default")), back()],
-            panel_clear_default: vec![run(), hint("Alt⏎", t!("footer.clear_default")), back()],
-            row: vec![enter(t!("footer.launch")), hint("⇧⏎", t!("footer.actions"))],
-            launch: vec![enter(t!("footer.launch"))],
-            no_match: vec![hint("", t!("footer.no_results"))],
+            panel_default: vec![
+                run(),
+                hint("Alt⏎", t!("footer.default").to_string()),
+                back(),
+            ],
+            panel_clear_default: vec![
+                run(),
+                hint("Alt⏎", t!("footer.clear_default").to_string()),
+                back(),
+            ],
+            row: vec![
+                enter(t!("footer.launch").to_string()),
+                hint("⇧⏎", t!("footer.actions").to_string()),
+            ],
+            launch: vec![enter(t!("footer.launch").to_string())],
+            no_match: vec![hint("", t!("footer.no_results").to_string())],
         }
     })
 }
@@ -134,7 +145,11 @@ impl Style {
 }
 
 fn count_label(n: usize, one: &'static str, many: &'static str) -> String {
-    if n == 1 { t!(one) } else { t!(many, count = n) }
+    if n == 1 {
+        t!(one).to_string()
+    } else {
+        t!(many, count = n).to_string()
+    }
 }
 
 fn chip_w(text_w: f32) -> f32 {
@@ -189,17 +204,24 @@ pub(super) fn draw_footer(ctx: &mut DrawCtx) {
         footer.has_actions,
         footer.can_default,
         footer.is_default,
-        footer.searching,
+        footer.backend_issue.is_some(),
     );
 
-    let count = if panel {
+    let count = if let Some(issue) = footer.backend_issue {
+        match issue {
+            BackendIssue::SearchTimeout => t!("footer.search_timeout").to_string(),
+            BackendIssue::QueueFull => t!("footer.backend_busy").to_string(),
+        }
+    } else if footer.saving_default {
+        t!("footer.saving_default").to_string()
+    } else if footer.default_unconfirmed {
+        t!("footer.default_unconfirmed").to_string()
+    } else if panel {
         count_label(
             footer.action_count,
             "footer.count_action_one",
             "footer.count_action_many",
         )
-    } else if footer.loading {
-        t!("footer.searching").to_string()
     } else if empty {
         String::new()
     } else {

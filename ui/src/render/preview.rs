@@ -1,10 +1,9 @@
 use std::rc::Rc;
 
 use cosmic_text::Weight;
-use wayrun_core::wire::IconShape;
 
 use crate::geom::Rect;
-use crate::icons::IconDraw;
+use crate::icons::{IconClip, IconDraw};
 use crate::text::{Shaped, TextEngine, TextStyle, line_height, split_wide};
 use crate::theme::tint;
 use crate::view::{Frame, PreviewView};
@@ -122,7 +121,7 @@ fn draw_image(ctx: &mut DrawCtx, path: &str) {
             y: canvas.px(square_y),
             size,
             opacity: frame.opacity,
-            shape: IconShape::Square,
+            shape: IconClip::Square,
         },
     );
 }

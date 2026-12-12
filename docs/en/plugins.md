@@ -59,8 +59,9 @@ the query.
 
 A provider that cannot score an item, such as an external host, lists its rows
 instead. They sit below every scored row and fill the remaining slots in the
-provider's own order. In the default chain a keyword-less external host is
-bounded by a quarter-second deadline, so a stalled host never delays the card.
+provider's own order. The default chain searches up to four independent external
+hosts concurrently. They share one 250 ms deadline, including time spent waiting
+for a slot. Plugins served by the same resident process run in entry order.
 
 ## Built-in plugins
 
@@ -82,18 +83,24 @@ under `$HOME`; they then keep no cache.
 
 ## Result actions
 
+The pointer changes to a hand over clickable results, actions and groups.
+The search field uses a text cursor. Display-only rows and the loading area
+use the default pointer.
+
 A row can carry secondary commands, shown in the `Shift+Enter` panel. They
 differ by result type:
 
-- `file-search` and `path-search` offer "Open in terminal", "Reveal in file
-  manager" and "Copy path", then an **Open with** group for the system's other
-  handlers, which opens a further panel level.
+- `file-search`, `path-search` and `path-lookup` offer "Open in terminal",
+  "Reveal in file manager" and "Copy path", then an **Open with** group for the
+  system's other handlers, which opens a further panel level.
 - `app-search` lists the entry's `[Desktop Action …]` groups.
-- An external host's rows carry whatever `actions` it attaches. The workspace's
-  `web.lua`, for example, offers "Copy URL".
+- An external host's rows carry only whatever `actions` it attaches; the
+  built-in file commands are not added. The workspace's `web.lua`, for example,
+  offers "Copy URL".
 
-The row's own command leads the panel. An external host's own actions follow
-the plugin's.
+The row's own command leads the panel. Actions belong to the plugin that
+produced the row, so a remembered default for one provider never marks another
+provider's identical action.
 
 Give an action an `id` to let the user make it the default `Enter` action with
 `Alt+Enter`. The panel's **Open** entry, the row's own command, takes the

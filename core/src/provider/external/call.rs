@@ -1,5 +1,4 @@
 use std::io;
-use std::process;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,11 +6,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::process::Command;
 
 use super::HOST_TIMEOUT;
 use super::parse::{host_error, parse_result_items, parse_rows};
 use crate::plugin::Emit;
+use crate::provider::host::{self, Frame};
 use crate::wire::ResultItem;
 
 /// The id of the next host request; partial notifications carry it back.
@@ -43,7 +42,7 @@ async fn host_call_streaming(
     resident: bool,
     request: &serde_json::Value,
     limit: Duration,
-    partial: impl FnMut(serde_json::Value) + Send + 'static,
+    partial: impl FnMut(Vec<serde_json::Value>) + Send + 'static,
 ) -> Option<serde_json::Value> {
     if resident {
         super::super::resident::call_stream(command, request, limit, partial).await
@@ -62,66 +61,45 @@ async fn rpc_call_within(
     rpc_call_streaming(command, request, limit, &mut |_| {}).await
 }
 
-/// One fork-per-call round trip: write the request, close stdin, then read the
-/// host's lines; an id-less line is a partial, the first with an id the reply.
 async fn rpc_call_streaming(
     command: &str,
     request: &serde_json::Value,
     limit: Duration,
-    partial: &mut impl FnMut(serde_json::Value),
+    partial: &mut impl FnMut(Vec<serde_json::Value>),
 ) -> Option<serde_json::Value> {
+    let request_id = request.get("id")?.as_u64()?;
     let mut req_str = serde_json::to_string(request).ok()?;
     req_str.push('\n');
-
-    let mut tries = 0;
-    let mut child = loop {
-        // The deadline drops the exchange; without this the host would keep
-        // running (and keep holding whatever it is stuck on).
-        let spawned = Command::new(command)
-            .kill_on_drop(true)
-            .stdin(process::Stdio::piped())
-            .stdout(process::Stdio::piped())
-            .stderr(process::Stdio::inherit())
-            .spawn();
-        match spawned {
-            Ok(child) => break child,
-            // Another thread's fork held a just-written script open until it
-            // exec'd; a brief retry outlasts that window.
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && tries < 3 => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            // a missing command is the ordinary "not installed"; a permission
-            // or exec failure is worth naming over the call's silence
-            Err(error) => {
-                if error.kind() != io::ErrorKind::NotFound {
-                    eprintln!("wayrun-core: external host {command}: {error}");
-                }
-                return None;
-            }
-        }
-    };
-
-    let stdout = child.stdout.take()?;
-    let mut lines = tokio::io::BufReader::new(stdout).lines();
 
     // The whole exchange is bounded: a host that never reads stdin cannot block
     // the write past the deadline, and draining stdout lets it exit.
     let exchange = async {
+        let mut child = match host::spawn(command).await {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("no stdout pipe"))?;
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(req_str.as_bytes()).await?;
             drop(stdin); // close stdin so the host sees EOF (one-shot)
         }
         let mut reply = None;
         while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if value.get("id").is_some() {
-                reply.get_or_insert(value);
+            if reply.is_some() {
                 continue;
             }
-            partial(value);
+            if let Ok(value) = serde_json::from_str(&line) {
+                match host::reply_frame(value, request_id) {
+                    Some(Frame::Reply(value)) => reply = Some(value),
+                    Some(Frame::Partial(rows)) => partial(rows),
+                    None => {}
+                }
+            }
         }
         let _ = child.wait().await;
         Ok::<_, io::Error>(reply)
@@ -194,15 +172,7 @@ pub(super) async fn query_external_streaming(
         let last = Arc::clone(&last);
         let plugin = plugin.to_string();
         let icon = icon.to_string();
-        move |value: serde_json::Value| {
-            let Some(rows) = value
-                .get("params")
-                .and_then(|params| params.get("rows"))
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-            else {
-                return;
-            };
+        move |rows: Vec<serde_json::Value>| {
             let rows = parse_rows(rows, &plugin, &icon);
             if let Some(emit) = &emit {
                 // Partial rows are best-effort; the final payload is the answer.
@@ -336,9 +306,14 @@ mod tests {
             &dir,
             "stream.sh",
             r#"#!/bin/sh
-read line
-printf '%s\n' '{"jsonrpc":"2.0","method":"partial","params":{"id":1,"rows":[{"title":"first"}]}}'
-printf '%s\n' '{"jsonrpc":"2.0","result":[{"title":"final"}],"id":1}'
+IFS= read -r line
+id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '%s\n' '{"jsonrpc":"2.0","result":[{"title":"old"}],"id":0}'
+printf '{"jsonrpc":"1.0","result":[],"id":%s}\n' "$id"
+printf '{"jsonrpc":"2.0","method":"other","params":{"id":%s,"rows":[{"title":"ignored"}]}}\n' "$id"
+printf '%s\n' '{"jsonrpc":"2.0","method":"partial","params":{"id":0,"rows":[{"title":"old"}]}}'
+printf '{"jsonrpc":"2.0","method":"partial","params":{"id":%s,"rows":[{"title":"first"}]}}\n' "$id"
+printf '{"jsonrpc":"2.0","result":[{"title":"final"}],"id":%s}\n' "$id"
 "#,
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -349,6 +324,7 @@ printf '%s\n' '{"jsonrpc":"2.0","result":[{"title":"final"}],"id":1}'
         assert_eq!(rows[0].title, "final");
         let partial = rx.try_recv().expect("the partial was forwarded");
         assert_eq!(partial[0].title, "first");
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -358,8 +334,9 @@ printf '%s\n' '{"jsonrpc":"2.0","result":[{"title":"final"}],"id":1}'
             &dir,
             "half.sh",
             r#"#!/bin/sh
-read line
-printf '%s\n' '{"jsonrpc":"2.0","method":"partial","params":{"id":1,"rows":[{"title":"kept"}]}}'
+IFS= read -r line
+id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","method":"partial","params":{"id":%s,"rows":[{"title":"kept"}]}}\n' "$id"
 "#,
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);

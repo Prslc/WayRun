@@ -1,6 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
+use std::iter::from_fn;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,6 +33,10 @@ impl Tables {
             names: Vec::new(),
             paths: Vec::new(),
         }
+    }
+
+    pub(super) fn remaining(&self, cap: usize) -> usize {
+        cap.saturating_sub(self.dirs.len() + self.files.len())
     }
 
     /// The image's length for the tables as they stand.
@@ -97,27 +102,70 @@ impl Tables {
 /// files, with hidden names and `[files] exclude` filtered out.
 pub(super) struct DirEntries {
     pub dirs: Vec<OsString>,
-    pub files: Vec<OsString>,
+    pub files: Vec<u8>,
+    pub listing_failed: bool,
+    pub truncated: bool,
 }
 
-pub(super) fn read_dir_entries(path: &Path, exclude: &[String]) -> Option<DirEntries> {
+pub(super) struct Budget(AtomicUsize);
+
+impl Budget {
+    pub(super) fn new(remaining: usize) -> Self {
+        Self(AtomicUsize::new(remaining))
+    }
+
+    fn take(&self) -> bool {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    fn exhausted(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == 0
+    }
+}
+
+pub(super) fn read_dir_entries(
+    path: &Path,
+    exclude: &[String],
+    budget: &Budget,
+) -> Option<DirEntries> {
     let mut entries = DirEntries {
         dirs: Vec::new(),
         files: Vec::new(),
+        listing_failed: false,
+        truncated: false,
     };
     for entry in fs::read_dir(path).ok()? {
-        let entry = entry.ok()?;
+        let Ok(entry) = entry else {
+            entries.listing_failed = true;
+            break;
+        };
         let name = entry.file_name();
         if !keep_name(&name, exclude) {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
+            entries.listing_failed = true;
             continue;
         };
+        if !kind.is_dir() && !kind.is_file() {
+            continue;
+        }
+        if !budget.take() {
+            entries.truncated = true;
+            break;
+        }
         if kind.is_dir() {
             entries.dirs.push(name);
-        } else if kind.is_file() {
-            entries.files.push(name);
+        } else {
+            let bytes = name.as_bytes();
+            entries
+                .files
+                .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            entries.files.extend_from_slice(bytes);
         }
     }
     Some(entries)
@@ -138,6 +186,7 @@ struct Seg {
     chain: Vec<u32>,
     depth: u32,
     mtime_ns: i64,
+    listing_failed: bool,
     name: Vec<u8>,
     lower: String,
     /// The file names, each a u32 length and its bytes, so a directory's files
@@ -145,28 +194,9 @@ struct Seg {
     files: Vec<u8>,
 }
 
-/// The walk's limits: the entries produced so far, and whether a directory's
-/// mtime could not be read at all.
 struct Limits {
-    cap: usize,
-    count: AtomicUsize,
-    over: AtomicBool,
+    budget: Budget,
     failed: AtomicBool,
-}
-
-impl Limits {
-    /// Past `cap` with headroom the merge truncates anyway, and the count is
-    /// only there to bound what the walk holds.
-    fn add(&self, entries: usize) {
-        let total = self.count.fetch_add(entries, Ordering::Relaxed) + entries;
-        if total > self.cap + self.cap / 2 {
-            self.over.store(true, Ordering::Relaxed);
-        }
-    }
-
-    fn stop(&self) -> bool {
-        self.over.load(Ordering::Relaxed)
-    }
 }
 
 /// The walk's thread count: one per core, since a directory task is small.
@@ -211,6 +241,15 @@ pub(super) fn walk_into(
     if !root.is_dir() {
         return None;
     }
+    let mtime_ns = mtime_ns(root)?;
+    let limits = Limits {
+        budget: Budget::new(tables.remaining(cap).checked_sub(1)?),
+        failed: AtomicBool::new(false),
+    };
+    let entries = read_dir_entries(root, exclude, &limits.budget);
+    if parent == u32::MAX && entries.is_none() {
+        return None;
+    }
     let root_bytes = root.as_os_str().as_bytes();
     let name = root.file_name().map(OsStr::as_bytes).unwrap_or(root_bytes);
     let (name_off, name_len) = push_name(&mut tables.names, name);
@@ -220,16 +259,20 @@ pub(super) fn walk_into(
         name_off,
         name_len,
         depth,
-        mtime_ns: mtime_ns(root)?,
+        listing_failed: entries
+            .as_ref()
+            .is_none_or(|entries| entries.listing_failed),
+        mtime_ns,
         path_off,
         path_len,
         path_bloom: bloom128(root_lower.as_bytes()).to_le_bytes(),
     });
     let root_slot = tables.dirs.len() as u32 - 1;
 
-    let entries = read_dir_entries(root, exclude)?;
-    for name in &entries.files {
-        let bytes = name.as_os_str().as_bytes();
+    let Some(entries) = entries else {
+        return Some(());
+    };
+    for bytes in file_names(&entries.files) {
         let (name_off, name_len) = push_name(&mut tables.names, bytes);
         tables.files.push(FileOut {
             dir: root_slot,
@@ -238,12 +281,6 @@ pub(super) fn walk_into(
             name_bloom: bloom64(&name_haystack(bytes)).to_le_bytes(),
         });
     }
-    let limits = Limits {
-        cap,
-        count: AtomicUsize::new(1 + entries.files.len()),
-        over: AtomicBool::new(false),
-        failed: AtomicBool::new(false),
-    };
     let segs = Mutex::new(Vec::new());
     pool.scope(|scope| {
         for (ordinal, name) in entries.dirs.iter().enumerate() {
@@ -318,14 +355,17 @@ fn read_task(task: Task, exclude: &[String], limits: &Limits) -> (Option<Seg>, V
         chain: task.chain,
         depth: task.depth,
         mtime_ns,
+        listing_failed: false,
         lower: task.lower,
         files: Vec::new(),
     };
     let mut children = Vec::new();
-    if !limits.stop()
-        && let Some(entries) = read_dir_entries(&task.path, exclude)
-    {
-        limits.add(entries.dirs.len() + entries.files.len());
+    if !limits.budget.exhausted() {
+        let Some(entries) = read_dir_entries(&task.path, exclude, &limits.budget) else {
+            seg.listing_failed = true;
+            return (Some(seg), children);
+        };
+        seg.listing_failed = entries.listing_failed;
         for (ordinal, name) in entries.dirs.iter().enumerate() {
             children.push(task_of(
                 &seg.chain,
@@ -336,18 +376,7 @@ fn read_task(task: Task, exclude: &[String], limits: &Limits) -> (Option<Seg>, V
                 seg.depth,
             ));
         }
-        let size: usize = entries
-            .files
-            .iter()
-            .map(|name| name.as_os_str().as_bytes().len() + 4)
-            .sum();
-        seg.files = Vec::with_capacity(size);
-        for name in &entries.files {
-            let bytes = name.as_os_str().as_bytes();
-            seg.files
-                .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            seg.files.extend_from_slice(bytes);
-        }
+        seg.files = entries.files;
     }
     (Some(seg), children)
 }
@@ -373,14 +402,13 @@ fn merge(tables: &mut Tables, root_slot: u32, depth: u32, cap: usize, segs: Vec<
             name_len,
             depth: seg.depth,
             mtime_ns: seg.mtime_ns,
+            listing_failed: seg.listing_failed,
             path_off,
             path_len,
             path_bloom: bloom128(seg.lower.as_bytes()).to_le_bytes(),
         });
         stack.push(slot);
-        let mut at = 0;
-        while let Some((name, next)) = split_files(&seg.files, at) {
-            at = next;
+        for name in file_names(&seg.files) {
             if tables.dirs.len() + tables.files.len() >= cap {
                 return;
             }
@@ -393,6 +421,15 @@ fn merge(tables: &mut Tables, root_slot: u32, depth: u32, cap: usize, segs: Vec<
             });
         }
     }
+}
+
+pub(super) fn file_names(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = 0;
+    from_fn(move || {
+        let (name, next) = split_files(buf, at)?;
+        at = next;
+        Some(name)
+    })
 }
 
 /// One segment's length-prefixed file names: the name at `at` and where the
@@ -434,7 +471,7 @@ pub(super) fn build(home: &Path, cap: usize, exclude: &[String]) -> Option<Table
 mod tests {
     use super::*;
     use crate::provider::file::index::MAX_ENTRIES;
-    use crate::provider::file::index::scan::search_in;
+    use crate::provider::file::index::test_support::search_in;
     use crate::provider::file::index::test_support::{build_ok, parsed, shipped_exclude, write};
     use std::os::unix::fs::PermissionsExt;
 
@@ -563,6 +600,41 @@ mod tests {
         let bytes = build_ok(home, 3);
         let index = parsed(&bytes, home);
         assert_eq!(index.dir_count as usize + index.file_count as usize, 3);
+    }
+
+    #[test]
+    fn a_root_listing_stops_reading_at_the_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        for entry in 0..20 {
+            write(&home.join(format!("file-{entry}.txt")));
+        }
+
+        let entries = read_dir_entries(home, &[], &Budget::new(5)).unwrap();
+        assert_eq!(file_names(&entries.files).count(), 5);
+        assert!(entries.truncated);
+        assert!(!entries.listing_failed);
+
+        let bytes = build_ok(home, 6);
+        let index = parsed(&bytes, home);
+        assert_eq!((index.dir_count, index.file_count), (1, 5));
+        assert!(!index.dir(0).listing_failed);
+    }
+
+    #[test]
+    fn parallel_directory_reads_share_the_entry_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        for group in 0..12 {
+            for file in 0..20 {
+                write(&home.join(format!("group-{group}/file-{file}")));
+            }
+        }
+
+        let bytes = build_ok(home, 61);
+        let index = parsed(&bytes, home);
+        assert_eq!((index.dir_count, index.file_count), (13, 48));
+        assert!((0..index.dir_count).all(|slot| !index.dir(slot).listing_failed));
     }
 
     #[test]

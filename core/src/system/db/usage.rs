@@ -1,9 +1,13 @@
+mod key;
+
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
 use super::with_db;
 use crate::wire::Action;
+
+pub(crate) use key::UsageKey;
 
 /// Bump one command's launch count.
 pub fn record(command: &Action) -> Result<()> {
@@ -12,7 +16,7 @@ pub fn record(command: &Action) -> Result<()> {
 
 /// The usage counts behind the given action keys, for a caller ordering a whole
 /// payload at once: one query, not one per row.
-pub fn counts(keys: &[String]) -> HashMap<String, u32> {
+pub fn counts(keys: &[Option<UsageKey>]) -> HashMap<UsageKey, u32> {
     if keys.is_empty() {
         return HashMap::default();
     }
@@ -23,7 +27,7 @@ pub fn counts(keys: &[String]) -> HashMap<String, u32> {
 /// sqlite parses it once instead of once per payload size.
 const COUNT_BATCH: usize = 100;
 
-fn counts_with(conn: &Connection, keys: &[String]) -> Result<HashMap<String, u32>> {
+fn counts_with(conn: &Connection, keys: &[Option<UsageKey>]) -> Result<HashMap<UsageKey, u32>> {
     let mut counts = HashMap::default();
     let (full, tail) = keys.split_at(keys.len() / COUNT_BATCH * COUNT_BATCH);
     for keys in full
@@ -33,8 +37,11 @@ fn counts_with(conn: &Connection, keys: &[String]) -> Result<HashMap<String, u32
         let placeholders = vec!["?"; keys.len()].join(",");
         let sql = format!("SELECT on_click, count FROM usage WHERE on_click IN ({placeholders})");
         let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(keys), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+        let params = keys
+            .iter()
+            .map(|key| key.as_ref().map(|key| key.0.as_str()));
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            Ok((UsageKey(row.get(0)?), row.get::<_, u32>(1)?))
         })?;
         for row in rows {
             let (key, count) = row?;
@@ -45,15 +52,18 @@ fn counts_with(conn: &Connection, keys: &[String]) -> Result<HashMap<String, u32
 }
 
 fn record_with(conn: &Connection, command: &Action) -> Result<()> {
-    // A copy is no re-launchable target, so it stays out of the counts.
-    if matches!(command, Action::Copy { .. }) {
-        return Ok(());
+    if let Some(key) = UsageKey::for_action(command) {
+        increment(conn, &key, 1)?;
     }
+    Ok(())
+}
+
+pub(super) fn increment(conn: &Connection, key: &UsageKey, count: u32) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO usage (on_click, count) VALUES (?1, 1)
-         ON CONFLICT(on_click) DO UPDATE SET count = count + 1",
+        "INSERT INTO usage (on_click, count) VALUES (?1, ?2)
+         ON CONFLICT(on_click) DO UPDATE SET count = min(count + excluded.count, ?3)",
     )?
-    .execute([command.key()])?;
+    .execute(params![key.0, count, u32::MAX])?;
     Ok(())
 }
 
@@ -77,7 +87,7 @@ mod tests {
     fn count(conn: &Connection, command: &Action) -> u32 {
         conn.query_row(
             "SELECT count FROM usage WHERE on_click = ?1",
-            [command.key()],
+            [UsageKey::for_action(command).unwrap().0],
             |r| r.get(0),
         )
         .unwrap()
@@ -86,6 +96,23 @@ mod tests {
     fn rows(conn: &Connection) -> i64 {
         conn.query_row("SELECT count(*) FROM usage", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn existing_json_keys_are_read_and_incremented_in_place() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO usage (on_click, count) VALUES (?1, 7)",
+            [r#"{"type":"run","cmd":"firefox"}"#],
+        )
+        .unwrap();
+        let command = run("firefox");
+        let key = UsageKey::for_action(&command).unwrap();
+        let keys = [None, UsageKey::for_action(&command)];
+        assert_eq!(counts_with(&conn, &keys).unwrap()[&key], 7);
+        record_with(&conn, &command).unwrap();
+        assert_eq!(counts_with(&conn, &keys).unwrap()[&key], 8);
+        assert_eq!(rows(&conn), 1);
     }
 
     #[test]
@@ -118,8 +145,8 @@ mod tests {
         for i in 0..COUNT_BATCH + 3 {
             record_with(&conn, &run(&format!("cmd{i}"))).unwrap();
         }
-        let keys: Vec<String> = (0..COUNT_BATCH + 3)
-            .map(|i| run(&format!("cmd{i}")).key())
+        let keys: Vec<_> = (0..COUNT_BATCH + 3)
+            .map(|i| UsageKey::for_action(&run(&format!("cmd{i}"))))
             .collect();
 
         let counts = counts_with(&conn, &keys).unwrap();

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -24,12 +24,18 @@ pub struct PendingHost {
     pub resident: bool,
 }
 
+#[derive(Clone)]
+pub(super) enum EntryKind {
+    Builtin,
+    External,
+    Resident(String),
+}
+
+#[derive(Clone)]
 pub(super) struct Entry {
-    pub plugin: Box<dyn super::Plugin>,
+    pub plugin: Arc<dyn super::Plugin>,
     pub keyword: String,
-    /// An external host forks a process per call, so the default chain bounds it
-    /// with a deadline; a built-in answers off its own lists and is never cut off.
-    pub external: bool,
+    pub kind: EntryKind,
     /// Set while an external plugin runs on its placeholder identity, so startup
     /// forks nothing; `resolve_pending` clears it on first use.
     pub pending: Option<PendingHost>,
@@ -44,8 +50,8 @@ const DISCOVERY_CONCURRENCY: usize = 2;
 static CONFIG: tokio::sync::RwLock<Config> = tokio::sync::RwLock::const_new(Config {
     plugins: Vec::new(),
 });
-pub(super) static REGISTRY: tokio::sync::RwLock<Vec<Entry>> =
-    tokio::sync::RwLock::const_new(Vec::new());
+static REGISTRY: LazyLock<tokio::sync::RwLock<Arc<[Entry]>>> =
+    LazyLock::new(|| tokio::sync::RwLock::new(Arc::from([])));
 static REGISTRY_READY: AtomicBool = AtomicBool::new(false);
 /// Serializes the one-time build and config reloads (both take INIT first).
 static INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -58,6 +64,11 @@ pub(super) async fn ensure_loaded() {
             rebuild().await;
         }
     }
+}
+
+/// Pin the current providers without keeping a read lock during a search.
+pub(super) async fn snapshot() -> Arc<[Entry]> {
+    Arc::clone(&*REGISTRY.read().await)
 }
 
 /// Re-read `plugins.toml` and rebuild the registry, so resident mode picks up an
@@ -88,9 +99,9 @@ async fn apply(new_config: Config) {
     // The index exists only for `f`/`d`; with both gone, leave no cache behind.
     let index_enabled = owns_index(&entries);
     *CONFIG.write().await = new_config;
-    *REGISTRY.write().await = entries;
+    let mut registry = REGISTRY.write().await;
     crate::provider::file::index::sync_enabled(index_enabled);
-    crate::provider::file::index::settings_changed();
+    *registry = entries.into();
     REGISTRY_READY.store(true, Ordering::Release);
 }
 
@@ -133,14 +144,26 @@ pub async fn run_command(
     payload: Option<&serde_json::Value>,
 ) -> anyhow::Result<()> {
     ensure_loaded().await;
-    let reg = REGISTRY.read().await;
-    let Some(entry) = reg
+    run_command_in(&REGISTRY, id, action, payload).await
+}
+
+async fn run_command_in(
+    registry: &tokio::sync::RwLock<Arc<[Entry]>>,
+    id: &str,
+    action: &str,
+    payload: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    // Pin only the selected plugin so a slow command cannot hold up a reload.
+    let Some(plugin) = registry
+        .read()
+        .await
         .iter()
         .find(|entry| entry.plugin.meta().id.as_ref() == id)
+        .map(|entry| Arc::clone(&entry.plugin))
     else {
         anyhow::bail!("no plugin {id:?} in the registry");
     };
-    entry.plugin.command(action, payload).await
+    plugin.command(action, payload).await
 }
 
 /// Rebuild the registry when a host file changed, then ask only those hosts
@@ -163,7 +186,7 @@ pub async fn refresh_hosts() {
         if stale.is_empty() {
             return;
         }
-        *REGISTRY.write().await = build_entries(&config);
+        *REGISTRY.write().await = build_entries(&config).into();
         stale
     };
     // A changed script is reloaded by a fresh process, not the one that already
@@ -194,9 +217,9 @@ fn build_entries(config: &Config) -> Vec<Entry> {
         }
         if let Some(plugin) = map.remove(p.id.as_str()) {
             entries.push(Entry {
-                plugin,
+                plugin: Arc::from(plugin),
                 keyword: p.keyword.clone(),
-                external: false,
+                kind: EntryKind::Builtin,
                 pending: None,
             });
             continue;
@@ -214,14 +237,18 @@ fn build_entries(config: &Config) -> Vec<Entry> {
             resident,
         });
         entries.push(Entry {
-            plugin: Box::new(crate::provider::external::External::new(
+            plugin: Arc::new(crate::provider::external::External::new(
                 &p.id,
                 command.clone(),
                 meta,
                 resident,
             )),
             keyword: p.keyword.clone(),
-            external: true,
+            kind: if resident {
+                EntryKind::Resident(command.clone())
+            } else {
+                EntryKind::External
+            },
             pending,
         });
     }
@@ -309,13 +336,14 @@ async fn resolve_pending_filtered(keyword: Option<&str>, commands: Option<&[Stri
         else {
             continue; // leave the placeholder; a later use retries
         };
-        reg[index].plugin = Box::new(crate::provider::external::External::new(
+        let entry = &mut Arc::make_mut(&mut reg)[index];
+        entry.plugin = Arc::new(crate::provider::external::External::new(
             &host.id,
             host.command,
             Some(meta),
             host.resident,
         ));
-        reg[index].pending = None;
+        entry.pending = None;
     }
 }
 
@@ -474,6 +502,65 @@ pub async fn list_plugins() -> Vec<(String, String, String, String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::{Meta, Plugin};
+    use crate::wire::ResultItem;
+    use std::pin::Pin;
+
+    struct CommandPlugin(Meta);
+
+    impl Plugin for CommandPlugin {
+        fn meta(&self) -> &Meta {
+            &self.0
+        }
+
+        fn search(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<ResultItem>>> + Send + '_>> {
+            unreachable!()
+        }
+
+        fn command<'a>(
+            &'a self,
+            action: &'a str,
+            _: Option<&'a serde_json::Value>,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                assert_eq!(self.0.name, action);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_command_does_not_block_registry_replacement() {
+        let version = |name: &str| -> Arc<[Entry]> {
+            Arc::from([Entry {
+                plugin: Arc::new(CommandPlugin(Meta {
+                    id: "same-id".into(),
+                    name: name.into(),
+                    icon: "".into(),
+                    ready: String::new(),
+                })),
+                keyword: String::new(),
+                kind: EntryKind::External,
+                pending: None,
+            }])
+        };
+        let registry = tokio::sync::RwLock::new(version("old"));
+        // Poll the old command until it yields, then reload before it resumes.
+        let (result, ()) = tokio::join!(
+            biased;
+            run_command_in(&registry, "same-id", "old", None),
+            async { *registry.try_write().expect("registry is free") = version("new") },
+        );
+        result.unwrap();
+        run_command_in(&registry, "same-id", "new", None)
+            .await
+            .unwrap();
+    }
 
     fn parse(src: &str) -> Config {
         toml::from_str(src).unwrap()

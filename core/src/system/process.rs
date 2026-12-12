@@ -91,9 +91,9 @@ fn read_capped(pipe: &mut impl Read, cap: usize) -> (Vec<u8>, bool) {
     }
 }
 
-/// Wait for `child`, killing it at the deadline; true when it exited in time.
+/// Wait for a successful exit, killing the child at the deadline.
 pub fn wait_within(child: &mut Child, limit: Duration) -> bool {
-    wait_status(child, limit).is_some()
+    wait_status(child, limit).is_some_and(|status| status.success())
 }
 
 fn wait_status(child: &mut Child, limit: Duration) -> Option<ExitStatus> {

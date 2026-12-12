@@ -14,7 +14,7 @@ use wayland_client::protocol::{wl_output, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 use wayrun_core::trim_allocator;
 
-use crate::session::{backend, ipc};
+use crate::session::ipc;
 use wayrun_ui::render;
 
 use super::{Damage, Shell, scale};
@@ -34,6 +34,7 @@ impl Shell {
             return;
         }
 
+        self.backend.opened();
         let surface = self.compositor_state.create_surface(&self.qh);
         // KWin's input-method panel sits in the topmost layer, so an Overlay
         // surface would cover its candidate window; KWin gets one layer lower.
@@ -78,7 +79,6 @@ impl Shell {
         // one's: present/blit would attach a buffer before the first configure.
         self.configured = false;
         self.blur_sent = None;
-        self.ime_cursor_sent = None;
         self.first_frame_logged = false;
         // The previous surface may have left a callback outstanding; nothing
         // will answer it, so the new show starts unpaced.
@@ -105,7 +105,6 @@ impl Shell {
         if let Some(layer) = self.layer.as_ref() {
             layer.commit();
         }
-        self.enable_ime();
         self.arm_timer();
     }
 
@@ -128,6 +127,7 @@ impl Shell {
         // `app.fractional` is retained (an output property), so the next `open`
         // allocates at the exact ratio. Dropping the layer surface destroys it.
         self.layer = None;
+        self.cursor_icon = None;
         self.configured = false;
         self.frame_pending = false;
         self.needs_present = false;
@@ -143,13 +143,13 @@ impl Shell {
         self.buffers[1] = None;
         self.scratch_pool = None;
         self.buffer_stale[1] = Damage::FULL;
-        // Free the decoded icons: the resident shell sits hidden between shows
-        // and these grow with every distinct payload.
+        if self.app.timing {
+            self.icons.log_stats();
+        }
         self.icons.clear();
         self.text.clear_cache();
         self.markdown.clear();
-        // The dismissal cancels the core's pending search and reaps the warm hosts.
-        backend::dismiss();
+        self.backend.dismiss();
         self.app.hidden();
         ipc::VISIBLE.store(false, Ordering::Relaxed);
 
@@ -167,6 +167,11 @@ impl Shell {
         if self.layer.is_none() || !self.configured {
             return;
         }
+        // Keep the last complete frame until the reply or the short redraw deadline.
+        if self.app.defer_search_frame(now) {
+            self.needs_present = true;
+            return;
+        }
 
         let (physical_w, physical_h) = self.physical_size();
         if physical_w == 0 || physical_h == 0 {
@@ -182,22 +187,22 @@ impl Shell {
             self.schedule_retry();
             return;
         }
+        self.sync_cursor();
         self.needs_present = false;
         // The fade begins on the first frame that is actually drawn.
         self.app.start_entrance(now);
-        // A fresh pixmap, a moving dim (entrance) or a springing card needs the
-        // whole surface; a settled redraw only repaints the card rectangle.
         self.app.sync_split_height(now);
-        let animating = self.app.animating(now);
         self.app.advance(now);
-        let full = self.needs_full || animating;
-        self.needs_full = false;
-        {
+        let (damage, paint) = {
             let frame = self.app.frame(now);
             let Some(pixmap) = self.pixmap.as_mut() else {
                 return;
             };
-            render::draw(
+            let entrance = frame.opacity < 1.0 || frame.layout.offset_y != 0.0;
+            let full = self.needs_full || entrance || self.last_draw_was_entrance;
+            self.needs_full = false;
+            self.last_draw_was_entrance = entrance;
+            let (repaint, paint) = render::draw(
                 pixmap,
                 &frame,
                 &mut self.text,
@@ -206,35 +211,20 @@ impl Shell {
                 now,
                 full,
             );
-        }
-
-        // What the frame just changed, in physical pixels: a settled repaint is
-        // the card rect, spanned by the previous and current bottoms.
-        let surface_size = self.app.surface;
-        let scale = self.app.scale_factor();
-        let layout = self.app.layout();
-        let top = layout.card_top(surface_size);
-        let new_bottom = top + self.app.card_height();
-        let damage = if full {
-            Damage::FULL
-        } else {
-            let repaint = layout.card_repaint_rect(
-                surface_size,
-                self.app.card_height(),
-                self.app.last_card_bottom,
-            );
-            let (x0, y0) = (
-                (repaint.x * scale).floor() as i32,
-                (repaint.y * scale).floor() as i32,
-            );
-            let (x1, y1) = (
-                (repaint.right() * scale).ceil() as i32,
-                (repaint.bottom() * scale).ceil() as i32,
-            );
-            Damage::rect(x0, y0, x1 - x0, y1 - y0)
+            let damage = if full {
+                Damage::FULL
+            } else {
+                let scale = frame.scale;
+                let x0 = (repaint.x * scale).floor() as i32;
+                let y0 = (repaint.y * scale).floor() as i32;
+                let x1 = (repaint.right() * scale).ceil() as i32;
+                let y1 = (repaint.bottom() * scale).ceil() as i32;
+                Damage::rect(x0, y0, x1 - x0, y1 - y0)
+            };
+            (damage, paint)
         };
         self.pending_damage.add(damage);
-        self.app.last_card_bottom = new_bottom;
+        self.app.last_paint = Some(paint);
 
         // Capture the caret-free pixels before drawing the caret, so a blink
         // can restore them without a second frame pixmap.
@@ -273,6 +263,9 @@ impl Shell {
     /// A blink: repaint the caret over the restored patch and commit, without
     /// re-rendering the surface.
     pub(super) fn present_caret(&mut self, now: Instant) {
+        if self.needs_present {
+            return;
+        }
         self.restore_caret_patch();
         if let Some(pixmap) = self.pixmap.as_mut() {
             let frame = self.app.frame(now);
@@ -353,6 +346,15 @@ impl CompositorHandler for Shell {
         surface: &wl_surface::WlSurface,
         factor: i32,
     ) {
+        if self
+            .pointer
+            .as_ref()
+            .is_some_and(|pointer| pointer.surface() == surface)
+        {
+            self.cursor_icon = None;
+            self.sync_cursor();
+            return;
+        }
         if self
             .layer
             .as_ref()
@@ -440,6 +442,7 @@ impl LayerShellHandler for Shell {
             );
         }
         self.app.surface = (width, height);
+        self.app.resync_hover();
         self.configured = true;
         self.blur_sent = None;
         self.needs_full = true;

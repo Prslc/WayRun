@@ -1,17 +1,20 @@
 use std::time::Duration;
 
-use anyhow::Result;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
 
 use crate::protocol;
 use crate::rpc::{self, Search};
 use crate::watchers;
 
+const COMMAND_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
 /// Serve the JSON-RPC protocol until stdin closes. `protocol` owns the transport,
 /// `rpc` the method table; this owns the writer, watchers, search worker and loop.
-pub async fn serve() -> Result<()> {
+pub async fn serve() -> (io::Result<()>, Instant) {
     let (tx, rx) = mpsc::channel::<String>(32);
     let writer = protocol::spawn_writer(rx);
     let notify = {
@@ -39,24 +42,62 @@ pub async fn serve() -> Result<()> {
 
     let mut reader = BufReader::new(io::stdin()).lines();
     let search = Search::spawn(tx.clone());
-    // `command` waits on spawned processes, so it runs in a task; the handles
-    // are awaited before returning so a one-shot client still replies.
-    let mut pending: Vec<JoinHandle<()>> = Vec::new();
+    let mut pending = JoinSet::new();
 
-    while let Some(line) = reader.next_line().await? {
-        rpc::handle(&line, &tx, &search, &mut pending).await;
-    }
+    let input = loop {
+        match reader.next_line().await {
+            Ok(Some(line)) => rpc::handle(&line, &tx, &search, &mut pending).await,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+    };
 
-    // Cancel or reap pending work, then drain the writer so a one-shot client
-    // gets its last response; a wedged command must not keep the core alive.
-    const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+    let command_deadline = Instant::now() + COMMAND_DRAIN_TIMEOUT;
+    let shutdown_deadline = command_deadline + OUTPUT_DRAIN_GRACE;
     search.cancel();
-    for handle in pending {
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, handle).await;
+    drain_commands(&mut pending, command_deadline).await;
+    let _ = timeout_at(shutdown_deadline, async {
+        pending.shutdown().await;
+        let _ = tx.send(protocol::DRAIN.to_string()).await;
+        let _ = writer.await;
+    })
+    .await;
+
+    (input, shutdown_deadline)
+}
+
+async fn drain_commands(pending: &mut JoinSet<()>, deadline: Instant) {
+    let _ = timeout_at(deadline, async {
+        while pending.join_next().await.is_some() {}
+    })
+    .await;
+    pending.abort_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::sleep;
+
+    #[tokio::test(start_paused = true)]
+    async fn commands_share_one_deadline_and_earlier_replies_survive() {
+        let start = Instant::now();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut commands = JoinSet::new();
+        for seconds in [8, 1, 12] {
+            let tx = tx.clone();
+            commands.spawn(async move {
+                sleep(Duration::from_secs(seconds)).await;
+                tx.send(seconds).await.unwrap();
+            });
+        }
+
+        drain_commands(&mut commands, start + COMMAND_DRAIN_TIMEOUT).await;
+        assert_eq!(start.elapsed(), COMMAND_DRAIN_TIMEOUT);
+        while let Some(command) = commands.join_next().await {
+            assert!(command.unwrap_err().is_cancelled());
+        }
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert!(rx.try_recv().is_err());
     }
-
-    let _ = tx.send(protocol::DRAIN.to_string()).await;
-    let _ = writer.join();
-
-    Ok(())
 }

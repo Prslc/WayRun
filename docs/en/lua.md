@@ -48,11 +48,10 @@ the same column. Add `format = "markdown"` to render headings, emphasis, code,
 lists and quotes instead. An older launcher ignores the field and shows the
 source as plain text.
 
-A streaming search also receives `emit`. When the core supports streaming it
-passes a function, and each `emit(rows)` shows those rows at once while the
-search keeps running. The final return is still the authoritative payload. An
-older core passes `nil`, so guard it with `if emit then … end`; that core never
-sends the capability, and the plugin answers once as before.
+For streaming searches, each `emit(rows)` sends a complete snapshot to the
+core while the search continues. The launcher displays only the rows returned
+by the search function, so return the full list even if you called `emit`.
+Older cores pass `nil` for `emit`. Guard calls with `if emit then … end`.
 
 ## The plugin table
 

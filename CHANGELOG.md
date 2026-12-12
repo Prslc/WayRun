@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-12
+
+### Added
+
+- `[layout].preview_ratio` in `theme.toml` sets the fraction of the card's
+  content width used by the split preview (0.3–0.7).
+- Streaming JSON-RPC clients can pass a `search_id` to match intermediate
+  and final results to a query. Omitting it keeps the existing array format.
+
+### Changed
+
+- A search refresh waits up to 16 ms to paint the edit and new results
+  together, avoiding a blank flash on fast replies. Slower searches hide
+  the old list and show a centered progress indicator after 150 ms.
+  The launcher shows only the final results of a streaming search.
+- The launcher hides immediately after queuing a launch. A non-resident
+  launcher waits up to six seconds for command replies before exiting.
+- JSON-RPC `command` requests report execution failures with error `-32000`.
+  A `default` request reports storage failures with error `-32001`. Both
+  return `null` on success.
+- Split previews use the full `max_rows` body height even for short lists.
+  The default preview width grows from 46% to 56% of the content width.
+
+### Fixed
+
+- The launcher restores the system pointer on entry and updates its shape
+  over the search field, clickable results and action menus.
+- Nested plugin actions use the host's scope and accept only absolute icon
+  paths. Invalid entries are skipped individually. Each row marks at most
+  one executable action as its Enter default.
+- Searches time out after six seconds and discard held Enter presses. A
+  stalled core can no longer build up an unlimited queue of shell requests.
+  Expired commands and default changes still in the queue are discarded.
+- State database upgrades preserve compatible launch counts and default
+  actions. WayRun leaves databases from newer versions intact.
+- The action panel ignores attempts to run stale actions while a search is
+  pending or the input method is composing text.
+- Long image preview sessions keep a bounded bitmap cache. Visible images
+  take priority over background decoding when scrolling or changing searches.
+- The action panel refreshes after a default action is saved. The footer
+  reports unconfirmed changes and the panel respects navigation while saving.
+- Card reflow and row animations repaint and upload the affected region once
+  the entrance fade settles.
+- Very large directory listings respect the file index limit while being read,
+  including listings directly under the home directory.
+- File and directory searches stop scanning superseded queries so rapid typing
+  spends less time waiting for the latest results.
+- An exact `f` or `d` query returns an existing path of the requested type
+  without waiting for the file index to load or check directory changes.
+- Wayland input methods receive context around the query and its selection.
+  Ctrl+Space and Alt+Space no longer insert a space in the search field.
+- After changing a default action, the action panel restores the selected entry
+  when the final streaming reply matches the rows already on screen.
+- When the core's input closes, outstanding commands share a five-second
+  shutdown budget instead of each adding its own wait.
+- External plugin replies and streaming updates are matched to their current
+  request. A resident plugin that stalls can be restarted on the next call.
+- A file index refresh in progress respects changes to file exclusions and
+  cannot restore the cache after indexing is turned off.
+- File searches reuse the first directory scan when repairing an existing cache
+  after startup, reducing background refresh work.
+- File searches pick up files when a previously unreadable folder becomes
+  readable again, even if its contents have stayed the same.
+- External plugins in the default search chain now share a 250 ms deadline,
+  so slow plugins cannot add their timeouts together.
+- Results from an earlier search can no longer replace a newer query's rows
+  or trigger an action when Enter is waiting for the newer results.
+- A remembered default action is scoped to the plugin that produced the row,
+  so setting one on a file result no longer changes how another plugin's file
+  results open. External hosts' file rows show only the actions the host
+  attaches.
+
 ## [0.12.0] - 2026-11-12
 
 ### Added
@@ -956,7 +1028,8 @@ and, with `--core`, the backend service.
 - Resident mode over `$XDG_RUNTIME_DIR/wayrun.sock` for zero cold-start
   (`wayrun toggle`).
 
-[Unreleased]: https://github.com/Prslc/WayRun/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Prslc/WayRun/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Prslc/WayRun/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Prslc/WayRun/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Prslc/WayRun/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Prslc/WayRun/compare/v0.9.0...v0.10.0

@@ -22,8 +22,8 @@ error.
 | `search` | `{"text"}` | array of result items; sent as a notification, streams a `results` notification |
 | `dismiss` | — | `null` (the launcher closed: drops any search still in flight) |
 | `record` | `{"on_click": Action}` | `null` (bumps that command's usage count; a `copy` command is not recorded) |
-| `command` | an [`Action`](#actions) object | `null` (runs one row or panel command) |
-| `default` | `{"scope","action_id"}` | `null` (remembers the default Enter action for a plugin; a null `action_id` clears it) |
+| `command` | an [`Action`](#actions) object | `null` on success, error `-32000` on a reported execution failure |
+| `default` | `{"scope","action_id"}` | `null` after saving the default Enter action, error `-32001` on storage failure. A null or omitted `action_id` clears the default. |
 | `list_plugins` | — | plugin metadata; see [schema](#plugin-metadata-list-plugins) |
 | `theme` | — | theme colors |
 | `ping` | — | `"pong"` |
@@ -31,6 +31,38 @@ error.
 A request without an `id` is a notification: side effect only, no response.
 Unknown methods return `-32601`, malformed requests `-32600`, bad params
 `-32602`, and a non-JSON line `-32700`.
+
+For a `command` with an `id`, the core replies with that ID after the handler
+returns. A detached launch confirms handoff to the system helper. The launched
+application can still fail later. A plugin action waits for the host's reply.
+
+The shell starts each search immediately. When refreshing visible results it
+holds the last complete frame for up to 16 ms so fast replies can appear
+with the edit. The old rows stop accepting input immediately. If the search
+is still pending, the shell hides the list, preview and action panel, holds
+the card height and shows a centered indicator 150 ms after the search began.
+Consecutive edits share this delay. With reduced motion the indicator is static.
+The shell displays only the final results. An Enter press during the wait
+applies once to the current query's final results.
+
+Each edit restarts the six-second search deadline and discards any held
+Enter press. Partial results keep the original deadline. On timeout the shell
+cancels the search, discards any held Enter press and ignores late results.
+
+The shell queues up to 32 outgoing batches and reserves an extra slot for
+cancellation or dismissal. Up to 32 commands and default changes can await
+replies at once. A launch and its usage record enter the queue together.
+When the queue is full the launcher stays open and reports that it is busy.
+The writer skips expired batches before sending them.
+
+The launcher hides as soon as a launch is queued. A non-resident launcher
+keeps processing replies for up to six seconds from each command's submission.
+If the reply is lost, the outcome is unknown and the launcher skips retries
+to avoid executing the action twice.
+
+After stdin closes, outstanding `command` calls share five seconds to finish.
+The core cancels the remaining calls and gives queued output up to 250 ms more
+to flush. Applications already launched can keep running after the core exits.
 
 ## Notifications
 
@@ -47,6 +79,12 @@ The core also pushes JSON-RPC notifications, which carry no `id`:
 search, then answers with a `results` notification. A streaming host may emit
 `results_partial` notifications before that final payload. Sent **with** an
 `id`, `search` answers synchronously with the array, for one-shot clients.
+
+A streaming caller may include `search_id` as an unsigned 64-bit integer in
+the search params. Both result notifications then carry
+`{"search_id":17,"items":[…]}` as their params, with the caller's ID echoed
+back. A caller can use a new ID for each search and ignore queued results for
+earlier searches. Omitting `search_id` keeps the array form shown above.
 
 ## Actions
 
@@ -175,9 +213,9 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"command","params":{"plugin":"todo","ac
 
 The action name and payload are the plugin's own. The core routes them and runs
 the handler in the plugin's scope, so a Lua script's `fs.write`, `env` and
-`exec` work as they do in a search. The launcher is already dismissing when the
-command runs, so a failure reaches the journal, not the list; the reply itself
-is ignored.
+`exec` work as they do in a search. The core waits for the host's reply. A host
+error or a missing reply is logged and produces error `-32000` for a launcher
+request with an ID. The launcher tracks the reply after hiding the window.
 
 ## Streaming searches
 
@@ -189,10 +227,10 @@ params. A host may then send any number of notifications before its reply:
 ```
 
 `rows` is a result-item array with the same schema as the reply, and `id` is the
-request's own id. Each notification replaces the rows on screen. The final reply
-is authoritative and ends the search. A host that does not stream omits the
-notifications. An older core never sends `stream`, so a host treats the absent
-flag as "answer once".
+request's own id. The core checks `jsonrpc`, the request id and the message shape
+for every host response. Each `partial` contains a complete snapshot for
+streaming clients. The launcher displays only the rows in the final reply.
+If the core omits `stream`, the host sends only the final reply.
 
 ## Result items
 
@@ -234,17 +272,23 @@ text. A theme name or a `builtin:` glyph is not a preview.
 An `actions` entry is either a command,
 `{"title": string, "action": Action, "icon"?: string}`, or a group,
 `{"title": string, "children": [ …entries… ]}`, which Enter opens as a further
-level of the action panel. Icons use the same resolution as a row's `icon`.
+level of the action panel. Host action icons at every level must be absolute
+file paths. The core skips malformed entries, including commands with
+nonempty children, and drops groups with no valid children. Valid siblings
+remain in their original order.
 
-An entry may also carry `id` (its stable kind), `plugin` (the owner, which scopes
-a remembered default) and `default` (true when Enter runs it). The core assigns
-`plugin` and `default`; a host's values for those are ignored. A host sets `id`
-on its own actions to make them defaultable, a grouped entry included.
+An entry may also carry `id` (its stable kind), `plugin` (the plugin that
+produced the row, which scopes a remembered default) and `default` (true when
+Enter runs it). The core assigns `plugin` and `default` at every level and
+ignores host-supplied values for these fields. Give each executable entry
+a stable `id` to let users make it the default, including inside a group.
+Groups only open submenus. If multiple entries match saved defaults, the
+first executable match in depth-first panel order wins.
 
-The owning built-in provider adds its type-specific entries: a file reveal, a
-copy path, open in terminal, the system's other handlers for the content type, a
-`[Desktop Action …]` group, a copy link. A host's own entries are kept after
-them.
+The built-in provider that produced a row adds its type-specific entries: a
+file reveal, a copy path, open in terminal, the system's other handlers for the
+content type, a `[Desktop Action …]` group, a copy link. A host's rows carry
+only the entries the host attaches; the host can declare those kinds itself.
 
 An item without `on_click` is non-interactive, display only.
 
@@ -253,6 +297,13 @@ An item without `on_click` is non-interactive, display only.
 `record` bumps the launch count of the command `on_click` names. The counts rank
 the default providers' results where they otherwise tie. A `copy` command is
 exempt: its value is the copied text, not a target to re-open.
+
+WayRun stores counts and default Enter actions in
+`$XDG_STATE_HOME/wayrun/state.db` (by default `~/.local/state/wayrun/state.db`).
+On first initialization it imports compatible entries from
+`~/.local/share/wayrun/state.db`, falling back to `usage.db` in that directory.
+The source file stays in place. Counts for the same command across multiple
+titles are added together. A database from a newer schema is left intact.
 
 ### Icon specs
 

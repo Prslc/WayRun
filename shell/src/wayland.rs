@@ -6,6 +6,7 @@ mod surface;
 
 use std::env;
 use std::error::Error;
+use std::ops::ControlFlow;
 use std::process;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -18,13 +19,14 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::seat::keyboard::Modifiers;
+use smithay_client_toolkit::seat::pointer::{CursorIcon, ThemedPointer};
 use smithay_client_toolkit::shell::wlr_layer::{LayerShell, LayerSurface};
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use tiny_skia::Pixmap;
 use wayland_client::globals::GlobalList;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_shm};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_shm};
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
@@ -35,15 +37,13 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use crate::app::{self, State as Launcher};
-use crate::session::backend::BackendEvent;
+use crate::session::backend::{BackendClient, BackendEvent, REQUEST_TIMEOUT, RequestPoll};
 use crate::session::ipc;
-use crate::wayland::ime::Pending;
-use wayrun_core::wire::{IconShape, ResultItem};
-use wayrun_ui::config::{AppearanceConfig, Mode};
-use wayrun_ui::icons::{IconCache, IconKey};
+use crate::wayland::ime::{Pending, TextInputState};
+use wayrun_ui::config::AppearanceConfig;
+use wayrun_ui::icons::{IconCache, IconClip, IconKey};
 use wayrun_ui::markdown::MarkdownCache;
 use wayrun_ui::text::TextEngine;
-use wayrun_ui::theme;
 
 /// A changed rectangle in physical buffer pixels. `full` means the whole buffer, a
 /// zero-size rect means nothing changed; it keeps the two shm buffers in step.
@@ -162,7 +162,8 @@ pub struct Shell {
     /// size); the request is double-buffered state, so it is sent on change only.
     viewport_destination: Option<(u32, u32)>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
+    pointer: Option<ThemedPointer>,
+    cursor_icon: Option<CursorIcon>,
     /// Where the clipboard worker takes a show's read request, and where the
     /// decoded text comes back stamped with that show.
     paste_jobs: mpsc::Sender<u64>,
@@ -200,13 +201,13 @@ pub struct Shell {
     shm_format: wl_shm::Format,
     format_chosen: bool,
     blur_sent: Option<(i32, i32, i32, i32)>,
-    ime_cursor_sent: Option<(i32, i32, i32, i32)>,
-    wheel_accum: f32,
+    ime_state: TextInputState,
     pending: Pending,
     icons: IconCache,
     text: TextEngine,
     markdown: MarkdownCache,
     app: Launcher,
+    backend: BackendClient,
     resident: bool,
     /// `WAYRUN_IME_LOG=1`: every text-input event and the state `done` left; the
     /// preedit path cannot be driven from here, so it is the only diagnosis.
@@ -224,6 +225,7 @@ pub struct Shell {
     /// The retained frame must be laid down whole: a fresh pixmap, a scale or size
     /// change, or the entrance. A settled redraw repaints only the card.
     needs_full: bool,
+    last_draw_was_entrance: bool,
     exit: bool,
 }
 
@@ -235,6 +237,7 @@ impl Shell {
         globals: &GlobalList,
         paste_jobs: mpsc::Sender<u64>,
         icon_jobs: mpsc::Sender<(u64, IconKey)>,
+        backend: BackendClient,
     ) -> Result<Self, Box<dyn Error>> {
         let compositor = CompositorState::bind(globals, qh)?;
         let shm = Shm::bind(globals, qh)?;
@@ -268,6 +271,7 @@ impl Shell {
             viewport_destination: None,
             keyboard: None,
             pointer: None,
+            cursor_icon: None,
             paste_jobs,
             paste_generation: 0,
             modifiers: Modifiers::default(),
@@ -288,13 +292,13 @@ impl Shell {
             shm_format: wl_shm::Format::Argb8888,
             format_chosen: false,
             blur_sent: None,
-            ime_cursor_sent: None,
-            wheel_accum: 0.0,
+            ime_state: TextInputState::default(),
             pending: Pending::default(),
             icons: IconCache::new(icon_jobs),
             text: TextEngine::default(),
             markdown: MarkdownCache::default(),
             app: Launcher::new(),
+            backend,
             resident: env::var_os("WAYRUN_RESIDENT").is_some(),
             ime_log: env::var_os("WAYRUN_IME_LOG").is_some(),
             started: Instant::now(),
@@ -305,6 +309,7 @@ impl Shell {
             frame_pending: false,
             needs_present: false,
             needs_full: true,
+            last_draw_was_entrance: false,
             exit: false,
         })
     }
@@ -313,41 +318,45 @@ impl Shell {
         match event {
             BackendEvent::Theme(config) => {
                 self.icons.drop_tinted();
-                self.app.set_system_theme(
-                    theme::Theme::from_config(&config),
-                    Mode::from_wire(config.mode.as_deref()),
-                );
+                self.app.set_system_theme(&config);
             }
-            BackendEvent::Results(items) => self.on_results(items, true),
-            BackendEvent::ResultsPartial(items) => self.on_results(items, false),
+            BackendEvent::Results {
+                payload,
+                final_payload,
+            } => {
+                if self.layer.is_some() {
+                    let now = Instant::now();
+                    self.poll_search(now);
+                    self.handle_input(
+                        app::Input::Results {
+                            payload,
+                            final_payload,
+                        },
+                        now,
+                    );
+                }
+                return;
+            }
             BackendEvent::ImageReady(path) => {
                 self.icons.forget(&path);
                 self.redraw();
             }
-            BackendEvent::CoreExited => {
-                eprintln!("wayrun: the core exited");
+            BackendEvent::Reply { id, error } => {
+                if self.backend.accept_reply(id, error, Instant::now()) {
+                    self.finish_default(id, error.is_none());
+                }
+                return;
+            }
+            BackendEvent::Disconnected => {
+                eprintln!("wayrun: the core disconnected");
                 process::exit(1);
             }
         }
         self.redraw();
     }
 
-    /// A payload from the core; `final_payload` says whether the search ended.
-    fn on_results(&mut self, items: Vec<ResultItem>, final_payload: bool) {
-        // A payload landing after a dismissal or a clear must not repopulate
-        // rows the shell already dropped.
-        if self.layer.is_none() || self.app.query.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        if final_payload {
-            self.app.apply_results(items, now);
-            if self.app.take_held_submit() {
-                self.submit(now);
-            }
-        } else {
-            self.app.apply_partial(items, now);
-        }
+    fn warm_results(&mut self) {
+        self.icons.discard_queued();
         let font = &self.app.presentation.appearance.font;
         let scale = self.app.scale_factor();
         let icon_size = (font.icon() * scale).round() as u32;
@@ -361,12 +370,12 @@ impl Shell {
             // action glyphs tinted to their theme colour.
             if let Some(path) = &row.icon {
                 self.icons
-                    .warm(path, icon_size, row.icon_shape.unwrap_or_default());
+                    .warm(path, icon_size, app::icon_clip(row.icon_shape));
             }
             for action in &row.actions {
                 if let Some(path) = &action.icon {
                     self.icons
-                        .warm_tinted(path, icon_size, fg, IconShape::Square);
+                        .warm_tinted(path, icon_size, fg, IconClip::Square);
                 }
             }
         }
@@ -374,9 +383,10 @@ impl Shell {
 
     /// A decoded icon came back from the worker: store it and repaint, so a row
     /// that asked for it stops drawing blank.
-    pub fn on_icon(&mut self, generation: u64, key: IconKey, icon: Option<Pixmap>) {
-        self.icons.insert(generation, key, icon);
-        self.redraw();
+    pub fn on_icon(&mut self, id: u64, key: IconKey, icon: Option<Pixmap>) {
+        if self.icons.insert(id, key, icon) {
+            self.redraw();
+        }
     }
 
     /// `theme.toml` changed on disk. Radius, alpha, row count and the font
@@ -398,15 +408,7 @@ impl Shell {
             return;
         }
 
-        // A single-line field, so a pasted newline would otherwise shape a
-        // second line inside it.
-        let text: String = text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        self.app.insert(text.trim());
-        self.redraw();
-        self.query_changed();
+        self.handle_input(app::Input::Pasted(&text), Instant::now());
     }
 
     pub fn on_ipc(&mut self, command: ipc::Command) {
@@ -416,7 +418,7 @@ impl Shell {
             ipc::Command::Toggle => {
                 if self.layer.is_some() {
                     self.dismiss(now);
-                } else {
+                } else if !self.exit {
                     self.open(now);
                 }
             }
@@ -429,6 +431,7 @@ impl Shell {
     pub fn redraw(&mut self) {
         self.needs_present = true;
         self.pump();
+        self.sync_ime(false);
         let _ = self.conn.flush();
     }
 
@@ -484,10 +487,34 @@ impl Shell {
         TimeoutAction::ToDuration(Duration::from_millis(app::CARET_BLINK_MS))
     }
 
-    /// Whether the event loop should stop: set when the core dies or a
-    /// non-resident run dismisses.
-    pub fn is_done(&self) -> bool {
-        self.exit
+    fn poll_search(&mut self, now: Instant) -> Option<Duration> {
+        let wait = self.app.poll_search(now, REQUEST_TIMEOUT)?;
+        if wait.is_zero() {
+            self.backend.search("", now);
+            self.icons.discard_queued();
+            self.needs_full = true;
+            self.redraw();
+            return None;
+        }
+        Some(wait)
+    }
+
+    /// A dismissed one-shot shell still pumps replies until its last request settles.
+    pub fn dispatch_wait(&mut self) -> ControlFlow<(), Option<Duration>> {
+        let now = Instant::now();
+        let search_wait = self.poll_search(now);
+        loop {
+            match self.backend.poll_requests(now) {
+                RequestPoll::Expired(id) => self.finish_default(id, false),
+                RequestPoll::Wait(wait) => {
+                    return ControlFlow::Continue(Some(
+                        search_wait.map_or(wait, |search| search.min(wait)),
+                    ));
+                }
+                RequestPoll::Idle if self.exit => return ControlFlow::Break(()),
+                RequestPoll::Idle => return ControlFlow::Continue(search_wait),
+            }
+        }
     }
 }
 

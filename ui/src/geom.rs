@@ -1,4 +1,5 @@
 pub const ROW_H: f32 = 64.0;
+pub const MAX_ROWS: usize = 8;
 pub const PAD: f32 = 14.0;
 pub const SEARCH_H: f32 = 52.0;
 pub const GAP: f32 = 10.0;
@@ -6,16 +7,12 @@ pub const FOOTER_H: f32 = 28.0;
 pub const HAIRLINE_W: f32 = 1.0;
 pub const ACCENT_W: f32 = 3.0;
 pub const ACCENT_H: f32 = 28.0;
-/// The split view's preview column: one share of the card's content for every
-/// preview kind, so switching rows never changes the column's width.
-pub const PREVIEW_FRAC: f32 = 0.46;
+/// The split preview column takes this share of the card's content for every
+/// preview, so switching rows keeps its width; `preview_ratio` overrides it.
+pub const PREVIEW_FRAC: f32 = 0.56;
 pub const PREVIEW_MIN_W: f32 = 240.0;
 pub const PREVIEW_MAX_W: f32 = 560.0;
 pub const PREVIEW_GAP: f32 = 16.0;
-/// A text preview gets a readable minimum height; an image pane is fitted to
-/// the image and centered, so its body only needs room for a thumbnail.
-const IMAGE_MIN_H: f32 = 200.0;
-const TEXT_MIN_H: f32 = 220.0;
 /// The hairline's antialiased rim reaches one logical pixel past the card rect.
 pub const AA_PAD: f32 = 1.0;
 
@@ -50,6 +47,17 @@ impl Rect {
         }
     }
 
+    pub fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            w: self.right().max(other.right()) - x,
+            h: self.bottom().max(other.bottom()) - y,
+        }
+    }
+
     /// The rectangle shrunk by `by` on every side, never past zero.
     pub fn inset(self, by: f32) -> Self {
         Self {
@@ -72,13 +80,6 @@ impl Rect {
     }
 }
 
-/// The preview body's shape differs by content, never its column width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreviewKind {
-    Image,
-    Text,
-}
-
 /// The card's horizontal anchor on the output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Align {
@@ -98,6 +99,8 @@ pub struct Layout {
     pub align: Align,
     pub radius: f32,
     pub max_rows: usize,
+    /// The split preview column's share of the card's content width.
+    pub preview_ratio: f32,
     /// Hold the card at a full `max_rows` height in every state.
     pub fixed_height: bool,
     /// Whether the hint bar is drawn; hiding it gives its band back to the card.
@@ -115,6 +118,7 @@ impl Default for Layout {
             align: Align::Center,
             radius: 16.0,
             max_rows: 5,
+            preview_ratio: PREVIEW_FRAC,
             fixed_height: false,
             footer: true,
             offset_y: 0.0,
@@ -167,10 +171,10 @@ impl Layout {
     }
 
     /// The preview column's width for this card: one share of the content for
-    /// every kind, clamped so neither side collapses.
+    /// every preview, clamped so neither side collapses.
     pub fn preview_w(&self, surface: (u32, u32)) -> f32 {
         let (_, content) = self.row_band(surface);
-        (content * PREVIEW_FRAC)
+        (content * self.preview_ratio)
             .clamp(PREVIEW_MIN_W, PREVIEW_MAX_W)
             .min(content)
     }
@@ -210,18 +214,6 @@ impl Layout {
             w: self.card_w(surface),
             h: card_h,
         }
-    }
-
-    /// What a settled repaint restores: the card, the hairline's AA rim, and the
-    /// union of the previous and current bottoms so a shrink erases the old rows.
-    pub fn card_repaint_rect(&self, surface: (u32, u32), card_h: f32, last_bottom: f32) -> Rect {
-        let card = self.card_rect(surface, card_h);
-        let bottom = card.bottom().max(last_bottom);
-        Rect {
-            h: bottom - card.y,
-            ..card
-        }
-        .inflate(AA_PAD)
     }
 
     pub fn field_rect(&self, surface: (u32, u32)) -> Rect {
@@ -284,13 +276,12 @@ impl Layout {
         }
     }
 
-    /// The card's height for an explicit body height, split view included.
+    /// The card's height for an explicit body height.
     pub fn content_h_for(&self, body_h: f32) -> f32 {
         self.base_h() + GAP + body_h
     }
 
-    /// The list/preview body under a card of `card_h`; at rest it is the split
-    /// body outside fixed mode, `max_rows * ROW_H` with it.
+    /// The list/preview body under a card of `card_h`.
     pub fn body_h(&self, card_h: f32) -> f32 {
         (card_h - self.base_h() - GAP).max(0.0)
     }
@@ -299,15 +290,6 @@ impl Layout {
     /// below the field, so its hints never paint over the query.
     pub fn footer_fits(&self, card_h: f32) -> bool {
         card_h >= self.base_h()
-    }
-
-    /// The split body's height: an image needs room for a thumbnail, text a
-    /// readable minimum; a short list grows the card down either way.
-    pub fn split_h(&self, rows: usize, kind: PreviewKind) -> f32 {
-        match kind {
-            PreviewKind::Image => self.list_h(rows).max(IMAGE_MIN_H),
-            PreviewKind::Text => self.list_h(rows).max(TEXT_MIN_H),
-        }
     }
 
     /// The card with only the search field: what a pristine show rests at,
@@ -539,7 +521,7 @@ mod tests {
         assert_eq!(footer.h, FOOTER_H);
 
         // a settled repaint carries the AA rim and the previous bottom
-        let repaint = l.card_repaint_rect(surface, 200.0, card.bottom());
+        let repaint = l.card_rect(surface, 200.0).union(card).inflate(AA_PAD);
         assert_eq!((repaint.x, repaint.y), (card.x - AA_PAD, card.y - AA_PAD));
         assert_eq!(repaint.bottom(), card.bottom() + AA_PAD);
         assert_eq!(repaint.h, card.h + 2.0 * AA_PAD);
@@ -569,20 +551,38 @@ mod tests {
         );
         assert_eq!(content, width + preview_w + PREVIEW_GAP);
         assert_eq!(left + width + PREVIEW_GAP, preview_left);
+        assert!(preview_w > width, "the preview column outweighs the list");
         assert_eq!(
-            l.split_h(1, PreviewKind::Image),
-            IMAGE_MIN_H,
-            "a short list reserves a thumbnail"
+            l.body_h(l.content_h(l.max_rows)),
+            l.max_rows as f32 * ROW_H,
+            "the split body is the full window"
         );
-        assert!(l.content_h_for(l.split_h(1, PreviewKind::Image)) > l.content_h(1));
 
         let top = l.rows_top(surface);
         assert_eq!(l.row_at(surface, true, 0, 20, preview_left, top), None);
         assert_eq!(l.row_at(surface, false, 0, 20, preview_left, top), Some(0));
+        // a short list leaves the band below its rows inert for rows
+        assert_eq!(
+            l.row_at(surface, true, 0, 1, left, top + ROW_H),
+            None,
+            "the blank band under a short split list does not hit a row"
+        );
     }
 
     #[test]
-    fn a_text_preview_keeps_the_column_but_gets_a_minimum_height() {
+    fn a_configured_preview_ratio_moves_the_column() {
+        let l = Layout {
+            preview_ratio: 0.7,
+            ..Layout::default()
+        };
+        let surface = (1920, 1080);
+        let (_, content) = l.row_band(surface);
+        assert!((l.preview_w(surface) - content * 0.7).abs() < 0.001);
+        assert!(l.list_band(surface, true).1 < Layout::default().list_band(surface, true).1);
+    }
+
+    #[test]
+    fn a_text_preview_keeps_the_column() {
         let l = Layout::default();
         let surface = (1920, 1080);
         let width = l.preview_w(surface);
@@ -596,11 +596,6 @@ mod tests {
         assert_eq!(l.row_band(surface).1, list_w + width + PREVIEW_GAP);
         let (preview_left, _) = l.preview_band(surface);
         assert_eq!(left + list_w + PREVIEW_GAP, preview_left);
-        assert_eq!(
-            l.split_h(1, PreviewKind::Text),
-            TEXT_MIN_H,
-            "a short list gives the text a readable body"
-        );
         assert_eq!(
             l.row_at(surface, true, 0, 20, preview_left, l.rows_top(surface)),
             None
@@ -700,11 +695,6 @@ mod tests {
     fn the_body_fills_the_card_between_its_bands() {
         let l = Layout::default();
         assert_eq!(l.body_h(l.fixed_h()), l.max_rows as f32 * ROW_H);
-        assert_eq!(
-            l.body_h(l.content_h_for(l.split_h(1, PreviewKind::Image))),
-            l.split_h(1, PreviewKind::Image),
-            "a non-fixed split body is unchanged"
-        );
         assert_eq!(l.body_h(l.content_h(2)), l.list_h(2));
         assert_eq!(l.body_h(0.0), 0.0);
     }

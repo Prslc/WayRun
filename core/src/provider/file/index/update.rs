@@ -1,10 +1,11 @@
 use std::collections::HashSet;
+use std::fs;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use crate::provider::file::index::builder::{
-    Root, Tables, read_dir_entries, walk_into, walk_pool, walk_threads,
+    Budget, Root, Tables, file_names, read_dir_entries, walk_into, walk_pool, walk_threads,
 };
 use crate::provider::file::index::format::{
     DirOut, DirRec, FileOut, Index, bloom64, bloom128, name_haystack, push_dir_path, push_name,
@@ -17,8 +18,7 @@ use crate::provider::push_lowered;
 /// the better answer than re-reading the moved listings one by one.
 const PATCH_SHARE: usize = 4;
 
-/// Every recorded directory whose mtime differs from the stored one, so a patch
-/// re-reads exactly the listings that moved; empty means the image is fresh.
+/// Recheck changed mtimes and failed listings that can now be opened.
 pub(super) fn changed_dirs(index: &Index) -> Vec<u32> {
     if index.dir_count == 0 {
         return Vec::new();
@@ -33,7 +33,9 @@ pub(super) fn changed_dirs(index: &Index) -> Vec<u32> {
             for i in start..end {
                 let rec = index.dir(i);
                 push_dir_path(index, i, &mut path, &mut chain);
-                if mtime_ns(&path) != Some(rec.mtime_ns) {
+                if mtime_ns(&path) != Some(rec.mtime_ns)
+                    || (rec.listing_failed && fs::read_dir(&path).is_ok())
+                {
                     moved.push(i);
                 }
             }
@@ -94,6 +96,9 @@ pub(super) fn patch(
     exclude: &[String],
     cap: usize,
 ) -> Option<Tables> {
+    if index.dir_count as usize + index.file_count as usize >= cap {
+        return None;
+    }
     let mut patcher = Patcher {
         index: *index,
         tree: Tree::build(index)?,
@@ -131,8 +136,11 @@ impl<'a> Patcher<'a> {
     /// the children, whose own order is still the one the image stored.
     fn emit_verbatim(&mut self, slot: u32, parent: u32) -> Option<()> {
         let rec = self.index.dir(slot);
-        let new_slot = self.push_dir(rec, parent, rec.mtime_ns)?;
+        let new_slot = self.push_dir(rec, parent)?;
         for file in file_range(&self.index, slot) {
+            if self.tables.remaining(self.cap) == 0 {
+                return None;
+            }
             let rec = self.index.file(file);
             let (name_off, name_len) = push_name(&mut self.tables.names, rec.name);
             self.tables.files.push(FileOut {
@@ -153,15 +161,26 @@ impl<'a> Patcher<'a> {
     /// The listing moved: re-read it, matching the children the image has by
     /// name so their subtrees survive, and walking the children it lacks.
     fn emit_fresh(&mut self, slot: u32, parent: u32) -> Option<()> {
-        let rec = self.index.dir(slot);
+        let mut rec = self.index.dir(slot);
         let path = dir_path(&self.index, slot);
-        // stat before listing, as the walk does: a change landing between the two
-        // then leaves a stored mtime older than the disk, so the sweep re-reads
-        let mtime_ns = mtime_ns(&path)?;
-        let entries = read_dir_entries(&path, self.exclude)?;
-        let new_slot = self.push_dir(rec, parent, mtime_ns)?;
-        for name in &entries.files {
-            let bytes = name.as_os_str().as_bytes();
+        // Stat before listing so a concurrent edit leaves a later mtime for the next sweep.
+        rec.mtime_ns = mtime_ns(&path)?;
+        let budget = Budget::new(self.tables.remaining(self.cap).checked_sub(1)?);
+        let entries = read_dir_entries(&path, self.exclude, &budget);
+        if slot == 0 && entries.is_none() {
+            return None;
+        }
+        rec.listing_failed = entries
+            .as_ref()
+            .is_none_or(|entries| entries.listing_failed);
+        let new_slot = self.push_dir(rec, parent)?;
+        let Some(entries) = entries else {
+            return Some(());
+        };
+        if entries.truncated {
+            return None;
+        }
+        for bytes in file_names(&entries.files) {
             let (name_off, name_len) = push_name(&mut self.tables.names, bytes);
             self.tables.files.push(FileOut {
                 dir: new_slot,
@@ -194,6 +213,9 @@ impl<'a> Patcher<'a> {
                         self.exclude,
                         &self.pool,
                     )?;
+                    if self.tables.remaining(self.cap) == 0 {
+                        return None;
+                    }
                 }
             }
         }
@@ -201,8 +223,8 @@ impl<'a> Patcher<'a> {
     }
 
     /// Copy a directory record whose fields stand, giving it its new slot.
-    fn push_dir(&mut self, rec: DirRec<'_>, parent: u32, mtime_ns: i64) -> Option<u32> {
-        if self.tables.dirs.len() + self.tables.files.len() >= self.cap {
+    fn push_dir(&mut self, rec: DirRec<'_>, parent: u32) -> Option<u32> {
+        if self.tables.remaining(self.cap) == 0 {
             return None;
         }
         let (name_off, name_len) = push_name(&mut self.tables.names, rec.name);
@@ -213,7 +235,8 @@ impl<'a> Patcher<'a> {
             name_off,
             name_len,
             depth: rec.depth,
-            mtime_ns,
+            listing_failed: rec.listing_failed,
+            mtime_ns: rec.mtime_ns,
             path_off,
             path_len,
             path_bloom: bloom128(rec.path_lower.as_bytes()).to_le_bytes(),
@@ -265,6 +288,7 @@ mod tests {
     use crate::provider::file::index::format::{header_bytes, layout_ok};
     use crate::provider::file::index::test_support::{parsed, write};
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// The image's tables as text, in slot order, blooms included: what a patch
@@ -274,10 +298,11 @@ mod tests {
         let dirs = (0..index.dir_count).map(|i| {
             let d = index.dir(i);
             format!(
-                "d {} {} {} {} {} {:032x}",
+                "d {} {} {} {} {} {} {:032x}",
                 d.parent,
                 d.depth,
                 d.mtime_ns,
+                d.listing_failed,
                 String::from_utf8_lossy(d.name),
                 d.path_lower,
                 index.dir_bloom(i)
@@ -350,6 +375,7 @@ mod tests {
                 name_off,
                 name_len,
                 depth,
+                listing_failed: false,
                 mtime_ns: 0,
                 path_off,
                 path_len,
@@ -398,5 +424,56 @@ mod tests {
             vec![1],
             "only the directory whose listing moved is flagged"
         );
+    }
+
+    #[test]
+    fn patching_defers_to_the_walk_when_the_image_or_listing_hits_the_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        write(&home.join("data/original"));
+        let bytes = build(home, 5, &[]).unwrap().assemble(home, &[]);
+        let index = parsed(&bytes, home);
+
+        for file in 0..5 {
+            write(&home.join(format!("data/new-{file}")));
+        }
+        assert!(patch(&index, &[1], &[], 5).is_none());
+
+        let bytes = build(home, 5, &[]).unwrap().assemble(home, &[]);
+        let index = parsed(&bytes, home);
+        assert_eq!(index.dir_count + index.file_count, 5);
+        assert!(patch(&index, &[1], &[], 5).is_none());
+    }
+
+    #[test]
+    fn a_failed_listing_is_retried_when_reading_becomes_possible_without_an_mtime_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let directory = home.join("private");
+        write(&directory.join("existing.txt"));
+        let before_mtime = mtime_ns(&directory);
+
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&directory).is_ok() {
+            return;
+        }
+        let before = build(home, MAX_ENTRIES, &[]).unwrap().assemble(home, &[]);
+        let index = parsed(&before, home);
+        assert!(index.dir(1).listing_failed);
+        assert_eq!(index.file_count, 0);
+        assert!(changed_dirs(&index).is_empty());
+
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(mtime_ns(&directory), before_mtime);
+        let changed = changed_dirs(&index);
+        assert_eq!(changed, [1]);
+        let after = patch(&index, &changed, &[], MAX_ENTRIES)
+            .unwrap()
+            .assemble(home, &[]);
+        let index = parsed(&after, home);
+        assert_eq!(index.file_count, 1);
+        assert_eq!(index.file(0).name, b"existing.txt");
+        assert!(!index.dir(1).listing_failed);
+        assert!(changed_dirs(&index).is_empty());
     }
 }

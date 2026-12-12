@@ -46,6 +46,7 @@
 # top_ratio = 0.20           # the card's top edge, as a fraction of the output height
 # align = "center"           # horizontal anchor: left / center / right
 # max_rows = 5               # visible result rows
+# preview_ratio = 0.56       # split preview's share of the content width (0.3-0.7)
 # fixed_height = false       # hold the card at the max_rows height in every state
 
 [font]

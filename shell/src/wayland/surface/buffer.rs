@@ -271,7 +271,7 @@ impl Shell {
             }
         }
 
-        self.sync_ime_cursor();
+        self.sync_ime(true);
         true
     }
 

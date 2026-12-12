@@ -24,9 +24,9 @@ impl Runner {
         Self {
             meta: Meta {
                 id: "runner".into(),
-                name: t!("plugin.runner.name"),
+                name: t!("plugin.runner.name").to_string(),
                 icon: "builtin:terminal".into(),
-                ready: t!("plugin.runner.ready"),
+                ready: t!("plugin.runner.ready").to_string(),
             },
         }
     }

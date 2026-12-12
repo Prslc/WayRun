@@ -32,11 +32,10 @@ fn streamed_source(path: &str, size: u32) -> Option<Pixmap> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic).ok()?;
     file.seek(SeekFrom::Start(0)).ok()?;
-    let reader = BufReader::new(file);
     if magic == PNG_MAGIC {
-        decode_png(reader, size)
+        decode_png(file, size)
     } else if magic[..2] == JPEG_MAGIC {
-        decode_jpeg(reader, size)
+        decode_jpeg(BufReader::new(file), size)
     } else {
         None
     }
@@ -44,8 +43,8 @@ fn streamed_source(path: &str, size: u32) -> Option<Pixmap> {
 
 /// Decode a PNG row by row, box-averaging straight into the preview box, so a
 /// 4K source never materializes its full RGBA buffer. An interlaced PNG declines.
-fn decode_png<R: Read>(reader: R, size: u32) -> Option<Pixmap> {
-    let mut decoder = png::Decoder::new(reader);
+fn decode_png<R: Read + Seek>(reader: R, size: u32) -> Option<Pixmap> {
+    let mut decoder = png::Decoder::new(BufReader::new(reader));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
     let (source_w, source_h, interlaced) = {
@@ -299,6 +298,8 @@ fn resample_area(source: PixmapRef, target: &mut Pixmap, scale: f32, offset_x: f
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use image::ImageEncoder;
 
     use super::*;
@@ -353,7 +354,7 @@ mod tests {
         source.fill(tiny_skia::Color::from_rgba8(200, 40, 40, 255));
         let data = source.encode_png().unwrap();
 
-        let scaled = decode_png(data.as_slice(), 8).expect("a PNG decodes");
+        let scaled = decode_png(Cursor::new(data.as_slice()), 8).expect("a PNG decodes");
         assert!(
             scaled.width() <= 16 && scaled.height() <= 16,
             "{}x{}",

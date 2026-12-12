@@ -16,9 +16,9 @@ impl SystemCommands {
         Self {
             meta: Meta {
                 id: "system-commands".into(),
-                name: t!("plugin.system.name"),
+                name: t!("plugin.system.name").to_string(),
                 icon: "builtin:power".into(),
-                ready: t!("plugin.system.ready"),
+                ready: t!("plugin.system.ready").to_string(),
             },
         }
     }
@@ -71,36 +71,36 @@ fn do_search(input: &str) -> Vec<(Rank, ResultItem)> {
     // translates and matches too.
     let commands = [
         Command {
-            title: t!("command.lock"),
-            summary: t!("command.lock.description"),
+            title: t!("command.lock").to_string(),
+            summary: t!("command.lock.description").to_string(),
             keyword: "lock",
             icon: "builtin:lock",
             verb: SessionVerb::Lock,
         },
         Command {
-            title: t!("command.suspend"),
-            summary: t!("command.suspend.description"),
+            title: t!("command.suspend").to_string(),
+            summary: t!("command.suspend.description").to_string(),
             keyword: "suspend",
             icon: "builtin:suspend",
             verb: SessionVerb::Suspend,
         },
         Command {
-            title: t!("command.reboot"),
-            summary: t!("command.reboot.description"),
+            title: t!("command.reboot").to_string(),
+            summary: t!("command.reboot.description").to_string(),
             keyword: "reboot",
             icon: "builtin:reboot",
             verb: SessionVerb::Reboot,
         },
         Command {
-            title: t!("command.shutdown"),
-            summary: t!("command.shutdown.description"),
+            title: t!("command.shutdown").to_string(),
+            summary: t!("command.shutdown.description").to_string(),
             keyword: "shutdown",
             icon: "builtin:power",
             verb: SessionVerb::Shutdown,
         },
         Command {
-            title: t!("command.logout"),
-            summary: t!("command.logout.description"),
+            title: t!("command.logout").to_string(),
+            summary: t!("command.logout.description").to_string(),
             keyword: "logout",
             icon: "builtin:logout",
             verb: SessionVerb::Logout,

@@ -19,7 +19,12 @@ pub(super) fn render(path: &str, size: u32) -> Option<Pixmap> {
 pub(super) fn intrinsic_size(path: &str) -> Option<(u32, u32)> {
     if is_svg(path) {
         let data = load(path)?;
-        let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()?;
+        let tree = resvg::usvg::Tree::from_data(
+            &data,
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .ok()?;
         let size = tree.size();
         return Some((size.width().round() as u32, size.height().round() as u32));
     }
@@ -115,7 +120,12 @@ pub(super) fn render_glyph(path: &str, size: u32, color: [u8; 3]) -> Option<Pixm
 /// a second time with the ink fitted to the box, so it is crisp at the final size.
 fn render_svg_glyph(path: &str, size: u32, color: [u8; 3]) -> Option<Pixmap> {
     let data = load(path)?;
-    let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_data(
+        &data,
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )
+    .ok()?;
     let source = tree.size();
     if source.width() <= 0.0 || source.height() <= 0.0 {
         return None;
@@ -176,7 +186,12 @@ fn ink_bounds(pixmap: &Pixmap) -> Option<(u32, u32, u32, u32)> {
 
 /// Render the SVG into a `size`×`size` box, contained (aspect preserved).
 fn render_svg(data: &[u8], size: u32) -> Option<Pixmap> {
-    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_data(
+        data,
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )
+    .ok()?;
     let source = tree.size();
     if source.width() <= 0.0 || source.height() <= 0.0 {
         return None;

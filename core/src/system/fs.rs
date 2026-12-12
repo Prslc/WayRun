@@ -98,11 +98,48 @@ pub fn write_atomic_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let tmp = tmp_path(path);
-    let mut file = fs::File::create(&tmp)?;
-    write(&mut file)?;
-    drop(file);
-    fs::rename(&tmp, path)
+    StagedWrite::write(path, write)?.commit()
+}
+
+pub(crate) struct StagedWrite {
+    destination: PathBuf,
+    temporary: Option<PathBuf>,
+}
+
+impl StagedWrite {
+    pub(crate) fn write(
+        path: &Path,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let temporary = tmp_path(path);
+        let mut file = fs::File::create(&temporary)?;
+        let staged = Self {
+            destination: path.to_path_buf(),
+            temporary: Some(temporary),
+        };
+        write(&mut file)?;
+        Ok(staged)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.temporary
+            .as_deref()
+            .expect("only commit clears the staging path")
+    }
+
+    pub(crate) fn commit(mut self) -> io::Result<()> {
+        fs::rename(self.path(), &self.destination)?;
+        self.temporary = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(path) = &self.temporary {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Flatpak apps live in `<installation>/exports/share`, which only reaches

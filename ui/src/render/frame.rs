@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use tiny_skia::Pixmap;
 
+use crate::geom::Rect;
 use crate::icons::IconCache;
 use crate::markdown::MarkdownCache;
 use crate::text::TextEngine;
@@ -9,7 +10,7 @@ use crate::view::{Body, Frame};
 
 use super::DrawCtx;
 use super::canvas::Canvas;
-use super::{card, field, footer, list, panel, preview};
+use super::{card, field, footer, list, loading, panel, preview};
 
 pub fn draw(
     pixmap: &mut Pixmap,
@@ -19,7 +20,7 @@ pub fn draw(
     icons: &mut IconCache,
     now: Instant,
     full: bool,
-) {
+) -> (Rect, Rect) {
     let timing = frame.timing;
     let mut marks: Vec<(&str, Instant)> = Vec::new();
     let mut mark = |name: &'static str| {
@@ -28,6 +29,7 @@ pub fn draw(
         }
     };
     mark("start");
+    icons.begin_frame();
     let mut ctx = DrawCtx {
         canvas: Canvas { scale: frame.scale },
         pixmap,
@@ -43,9 +45,8 @@ pub fn draw(
     let dim_rgb = ctx.frame.dim_color();
     let card = layout.card_rect(surface, ctx.frame.card_h);
 
-    // The frame is retained, so a settled frame repaints only the card and
-    // leaves the dim in place; an animation or fresh frame repaints it all.
     let dim = ctx.frame.dim_alpha();
+    let (repaint, paint) = frame.repaint_bounds(now);
     if full {
         ctx.canvas.fill_all(
             ctx.pixmap,
@@ -57,8 +58,6 @@ pub fn draw(
             ],
         );
     } else {
-        let repaint =
-            layout.card_repaint_rect(surface, ctx.frame.card_h, ctx.frame.last_card_bottom);
         ctx.canvas.restore_dim(ctx.pixmap, repaint, dim, dim_rgb);
     }
     mark("clear");
@@ -71,6 +70,10 @@ pub fn draw(
     mark("query");
 
     match &ctx.frame.body {
+        Body::Loading {
+            elapsed: Some(elapsed),
+        } => loading::draw(&mut ctx, *elapsed),
+        Body::Loading { elapsed: None } => {}
         Body::Panel(_) => panel::draw_actions(&mut ctx),
         Body::List(view) if !view.rows.is_empty() => {
             let preview = view.preview;
@@ -83,7 +86,10 @@ pub fn draw(
     }
     mark("list");
 
-    if layout.footer && layout.footer_fits(ctx.frame.card_h) {
+    if !matches!(frame.body, Body::Loading { .. })
+        && layout.footer
+        && layout.footer_fits(ctx.frame.card_h)
+    {
         footer::draw_footer(&mut ctx);
         mark("footer");
     }
@@ -93,9 +99,18 @@ pub fn draw(
     let resting = layout.card_top(surface) + ctx.frame.content_h;
     let bottom = card.y + card.h;
     let mut band = None;
-    if full && bottom < resting {
-        ctx.canvas
-            .restore_dim_below(ctx.pixmap, bottom, surface, dim, dim_rgb);
+    if bottom < resting {
+        if full {
+            ctx.canvas
+                .restore_dim_below(ctx.pixmap, bottom, surface, dim, dim_rgb);
+        } else {
+            let overflow = Rect {
+                y: bottom,
+                h: repaint.bottom() - bottom,
+                ..repaint
+            };
+            ctx.canvas.restore_dim(ctx.pixmap, overflow, dim, dim_rgb);
+        }
         band = Some(bottom);
     }
 
@@ -115,6 +130,7 @@ pub fn draw(
         }
         eprintln!("{line}");
     }
+    (repaint, paint)
 }
 
 #[cfg(test)]
@@ -134,31 +150,23 @@ mod tests {
 
     #[test]
     fn a_markdown_preview_paints_structured_text() {
-        use crate::view::{ListView, PreviewView};
-        use wayrun_core::wire::ResultItem;
+        use crate::view::{ListView, PreviewView, RowView, RowWindow};
 
         let mut frame = test_frame((1600, 1080));
-        let rows = vec![ResultItem {
-            title: "note".into(),
-            summary: None,
-            on_click: None,
-            icon: None,
-            icon_shape: None,
-            preview: None,
-            actions: Vec::new(),
+        let rows = [RowView {
+            title: "note",
+            ..RowView::default()
         }];
         frame.body = Body::List(ListView {
-            rows: &rows,
+            rows: RowWindow::new(&rows, 0, &frame.layout, |row| *row),
             motion: &[],
-            first: 0,
             selected: 0,
             hovered: None,
             preview: Some(PreviewView::Markdown {
                 text: "# Title\n\n**bold** and `code`\n\n- one\n- two",
             }),
         });
-        let kind = crate::geom::PreviewKind::Text;
-        frame.card_h = frame.layout.content_h_for(frame.layout.split_h(1, kind));
+        frame.card_h = frame.layout.content_h(frame.layout.max_rows);
         frame.content_h = frame.card_h;
 
         let pixmap = render(&frame);
@@ -189,6 +197,30 @@ mod tests {
             true,
         );
         pixmap
+    }
+
+    #[test]
+    fn loading_animates_below_the_field_with_the_footer_hidden() {
+        use std::time::Duration;
+
+        let mut frame = test_frame((840, 500));
+        frame.layout.footer = false;
+        frame.card_h = frame.layout.content_h(2);
+        frame.content_h = frame.card_h;
+        frame.body = Body::Loading { elapsed: None };
+        let waiting = render(&frame);
+        frame.body = Body::Loading {
+            elapsed: Some(Duration::ZERO),
+        };
+        let first = render(&frame);
+        frame.body = Body::Loading {
+            elapsed: Some(Duration::from_millis(430)),
+        };
+        let next = render(&frame);
+        let top = frame.layout.rows_top(frame.surface) as usize * frame.surface.0 as usize;
+        assert_eq!(&first.pixels()[..top], &next.pixels()[..top]);
+        assert_ne!(&waiting.pixels()[top..], &first.pixels()[top..]);
+        assert_ne!(&first.pixels()[top..], &next.pixels()[top..]);
     }
 
     #[test]
@@ -396,7 +428,7 @@ mod tests {
         let mut frame = test_frame((1600, 1080));
         let card_h = frame.content_h;
         // The previous card was 200px taller than the current one.
-        frame.last_card_bottom = frame.layout.card_top(frame.surface) + card_h + 200.0;
+        frame.last_paint = Some(frame.layout.card_rect(frame.surface, card_h + 200.0));
 
         let mut text = TextEngine::with_family("Source Han Sans CN".to_string());
         let mut markdown = MarkdownCache::default();
@@ -423,5 +455,112 @@ mod tests {
             (255, 0, 255),
             "the old card's rows were erased"
         );
+    }
+
+    #[test]
+    fn regional_animation_frames_match_full_redraws_at_fractional_scale() {
+        use std::time::Duration;
+
+        use crate::present::RowMotion;
+        use crate::view::{ListView, PreviewView, RowView, RowWindow};
+
+        let now = Instant::now();
+        let titles: Vec<_> = (0..5).map(|i| format!("Result {i}")).collect();
+        let motion = [252.0, -148.0].map(|offset| {
+            Some(RowMotion {
+                offset,
+                alpha: 0.6,
+                started: now,
+            })
+        });
+        for scale in [1.0, 1.25, 1.5] {
+            let mut frame = test_frame((1000, 576));
+            frame.scale = scale;
+            frame.surfaces.dim = [32, 48, 64, 89];
+            let new_pixmap =
+                || Pixmap::new((1000.0 * scale) as u32, (576.0 * scale) as u32).unwrap();
+            let mut retained = new_pixmap();
+            let mut full = new_pixmap();
+            let mut text = TextEngine::default();
+            let mut markdown = MarkdownCache::default();
+            let mut icons = idle_icons();
+            let tall = frame.layout.content_h(5);
+            for (i, (height, count, preview)) in [
+                (frame.layout.empty_h(), 0, None),
+                (186.3, 5, None),
+                (
+                    289.7,
+                    5,
+                    Some(PreviewView::Text {
+                        text: "A preview with\nseveral lines.",
+                    }),
+                ),
+                (
+                    tall,
+                    3,
+                    Some(PreviewView::Markdown {
+                        text: "# Heading\n\n**Bold**",
+                    }),
+                ),
+                (244.2, 1, None),
+                (frame.layout.empty_h(), 0, None),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                frame.card_h = height;
+                frame.content_h = if preview.is_some() {
+                    tall
+                } else if count == 0 {
+                    height
+                } else {
+                    frame.layout.content_h(count)
+                };
+                frame.body = Body::List(ListView {
+                    rows: RowWindow::new(&titles[..count], 0, &frame.layout, |title| RowView {
+                        title,
+                        summary: Some("Result summary"),
+                        ..RowView::default()
+                    }),
+                    motion: &motion,
+                    selected: 0,
+                    hovered: None,
+                    preview,
+                });
+                let tick = now + Duration::from_millis(i as u64 * 16);
+                let (_, paint) = draw(
+                    &mut retained,
+                    &frame,
+                    &mut text,
+                    &mut markdown,
+                    &mut icons,
+                    tick,
+                    i == 0,
+                );
+                draw(
+                    &mut full,
+                    &frame,
+                    &mut text,
+                    &mut markdown,
+                    &mut icons,
+                    tick,
+                    true,
+                );
+                let mismatch = retained
+                    .pixels()
+                    .iter()
+                    .zip(full.pixels())
+                    .position(|(a, b)| a != b);
+                assert_eq!(
+                    mismatch.map(|at| (
+                        at % retained.width() as usize,
+                        at / retained.width() as usize
+                    )),
+                    None,
+                    "scale {scale}, frame {i}"
+                );
+                frame.last_paint = Some(paint);
+            }
+        }
     }
 }

@@ -1,14 +1,13 @@
 use std::time::Instant;
 
 use cosmic_text::Weight;
-use wayrun_core::wire::IconShape;
 
 use crate::geom;
-use crate::geom::{Layout, Rect};
-use crate::icons::IconDraw;
+use crate::geom::Rect;
+use crate::icons::{IconClip, IconDraw};
 use crate::present::RowMotion;
 use crate::theme::tint;
-use crate::view::Frame;
+use crate::view::{Frame, RowView, RowWindow};
 
 use super::DrawCtx;
 
@@ -21,43 +20,35 @@ const SUBMENU_GLYPH: &str = "›";
 
 /// One row the window draws: its item index, its rect (motion included) and the
 /// motion's opacity.
-pub(super) struct RowSlot {
+pub(super) struct RowSlot<'a> {
+    pub row: RowView<'a>,
     pub index: usize,
     pub rect: Rect,
     pub alpha: f32,
 }
 
-/// The fixed [`Layout::max_rows`] window the list and the panel share: pitch,
-/// motion and the cap live here, the caller only fills each row's content.
-pub(super) struct RowWindow<'a> {
-    pub layout: Layout,
-    pub surface: (u32, u32),
-    pub split: bool,
-    pub first: usize,
-    pub count: usize,
-    pub motion: &'a [Option<RowMotion>],
-    pub now: Instant,
-}
-
-impl RowWindow<'_> {
-    pub(super) fn slots(&self) -> impl Iterator<Item = RowSlot> + '_ {
-        let end = (self.first + self.layout.max_rows).min(self.count);
-        (self.first..end).map(move |index| {
-            let (alpha, offset) = self
-                .motion
+impl<'a> RowWindow<'a> {
+    pub(super) fn slots<'b>(
+        &'b self,
+        frame: &Frame<'_>,
+        split: bool,
+        motion: &'b [Option<RowMotion>],
+        now: Instant,
+    ) -> impl Iterator<Item = RowSlot<'a>> + 'b {
+        let layout = frame.layout;
+        let surface = frame.surface;
+        self.iter().map(move |(index, row)| {
+            let (alpha, offset) = motion
                 .get(index)
                 .copied()
                 .flatten()
-                .map_or((1.0, 0.0), |motion| motion.sample(self.now));
-            let rect = self
-                .layout
-                .row_rect(self.surface, self.split, index, self.first);
+                .map_or((1.0, 0.0), |motion| motion.sample(now));
+            let mut rect = layout.row_rect(surface, split, index, self.first());
+            rect.y += offset;
             RowSlot {
+                row,
                 index,
-                rect: Rect {
-                    y: rect.y + offset,
-                    ..rect
-                },
+                rect,
                 alpha,
             }
         })
@@ -141,7 +132,7 @@ pub(super) struct RowBody<'a> {
     pub hovered: bool,
     pub icon: Option<&'a str>,
     pub icon_tint: Option<[u8; 3]>,
-    pub icon_shape: IconShape,
+    pub icon_shape: IconClip,
     pub title: &'a str,
     pub bold: bool,
     pub summary: Option<&'a str>,
