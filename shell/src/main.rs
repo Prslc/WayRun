@@ -241,8 +241,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     })?;
     loop_handle.insert_source(icon_channel, |event, _, state: &mut Shell| {
-        if let ChannelEvent::Msg((generation, key, icon)) = event {
-            state.on_icon(generation, key, icon);
+        if let ChannelEvent::Msg((id, key, icon)) = event {
+            state.on_icon(id, key, icon);
         }
     })?;
     loop_handle.insert_source(appearance_channel, |event, _, state: &mut Shell| {

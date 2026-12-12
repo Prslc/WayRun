@@ -22,8 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Long image preview sessions keep a bounded bitmap cache. Visible images
+  take priority over background decoding when scrolling or changing searches.
 - The action panel refreshes after a default action is saved. The footer
   reports unconfirmed changes and the panel respects navigation while saving.
+- Card reflow and row animations repaint and upload the affected region once
+  the entrance fade settles.
 - Very large directory listings respect the file index limit while being read,
   including listings directly under the home directory.
 - File and directory searches stop scanning superseded queries so rapid typing

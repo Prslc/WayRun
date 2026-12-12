@@ -142,8 +142,9 @@ impl Shell {
         self.buffers[1] = None;
         self.scratch_pool = None;
         self.buffer_stale[1] = Damage::FULL;
-        // Free the decoded icons: the resident shell sits hidden between shows
-        // and these grow with every distinct payload.
+        if self.app.timing {
+            self.icons.log_stats();
+        }
         self.icons.clear();
         self.text.clear_cache();
         self.markdown.clear();
@@ -183,19 +184,18 @@ impl Shell {
         self.needs_present = false;
         // The fade begins on the first frame that is actually drawn.
         self.app.start_entrance(now);
-        // A fresh pixmap, a moving dim (entrance) or a springing card needs the
-        // whole surface; a settled redraw only repaints the card rectangle.
         self.app.sync_split_height(now);
-        let animating = self.app.animating(now);
         self.app.advance(now);
-        let full = self.needs_full || animating;
-        self.needs_full = false;
-        {
+        let (damage, paint) = {
             let frame = self.app.frame(now);
             let Some(pixmap) = self.pixmap.as_mut() else {
                 return;
             };
-            render::draw(
+            let entrance = frame.opacity < 1.0 || frame.layout.offset_y != 0.0;
+            let full = self.needs_full || entrance || self.last_draw_was_entrance;
+            self.needs_full = false;
+            self.last_draw_was_entrance = entrance;
+            let (repaint, paint) = render::draw(
                 pixmap,
                 &frame,
                 &mut self.text,
@@ -204,35 +204,20 @@ impl Shell {
                 now,
                 full,
             );
-        }
-
-        // What the frame just changed, in physical pixels: a settled repaint is
-        // the card rect, spanned by the previous and current bottoms.
-        let surface_size = self.app.surface;
-        let scale = self.app.scale_factor();
-        let layout = self.app.layout();
-        let top = layout.card_top(surface_size);
-        let new_bottom = top + self.app.card_height();
-        let damage = if full {
-            Damage::FULL
-        } else {
-            let repaint = layout.card_repaint_rect(
-                surface_size,
-                self.app.card_height(),
-                self.app.last_card_bottom,
-            );
-            let (x0, y0) = (
-                (repaint.x * scale).floor() as i32,
-                (repaint.y * scale).floor() as i32,
-            );
-            let (x1, y1) = (
-                (repaint.right() * scale).ceil() as i32,
-                (repaint.bottom() * scale).ceil() as i32,
-            );
-            Damage::rect(x0, y0, x1 - x0, y1 - y0)
+            let damage = if full {
+                Damage::FULL
+            } else {
+                let scale = frame.scale;
+                let x0 = (repaint.x * scale).floor() as i32;
+                let y0 = (repaint.y * scale).floor() as i32;
+                let x1 = (repaint.right() * scale).ceil() as i32;
+                let y1 = (repaint.bottom() * scale).ceil() as i32;
+                Damage::rect(x0, y0, x1 - x0, y1 - y0)
+            };
+            (damage, paint)
         };
         self.pending_damage.add(damage);
-        self.app.last_card_bottom = new_bottom;
+        self.app.last_paint = Some(paint);
 
         // Capture the caret-free pixels before drawing the caret, so a blink
         // can restore them without a second frame pixmap.

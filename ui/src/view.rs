@@ -1,7 +1,9 @@
+use std::time::Instant;
+
 use wayrun_core::wire::{ActionItem, ResultItem};
 
 use crate::config::FontConfig;
-use crate::geom::Layout;
+use crate::geom::{AA_PAD, Layout, Rect};
 use crate::present::RowMotion;
 use crate::theme::{Surfaces, Theme};
 
@@ -80,7 +82,7 @@ pub struct Frame<'a> {
     pub card_h: f32,
     /// The card's resting height, for the reflow band below a growing card.
     pub content_h: f32,
-    pub last_card_bottom: f32,
+    pub last_paint: Option<Rect>,
     /// The entrance fade, already eased.
     pub opacity: f32,
     pub theme: Theme,
@@ -92,6 +94,38 @@ pub struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    pub(crate) fn repaint_bounds(&self, now: Instant) -> (Rect, Rect) {
+        let mut paint = self
+            .layout
+            .card_rect(self.surface, self.card_h.max(self.content_h));
+        if let Body::List(list) = &self.body {
+            let visible = self
+                .layout
+                .max_rows
+                .min(list.rows.len().saturating_sub(list.first));
+            for (index, motion) in list
+                .motion
+                .iter()
+                .enumerate()
+                .skip(list.first)
+                .take(visible)
+            {
+                if let Some(motion) = motion {
+                    let mut row = self.layout.row_rect(
+                        self.surface,
+                        list.preview.is_some(),
+                        index,
+                        list.first,
+                    );
+                    row.y += motion.sample(now).1;
+                    paint = paint.union(row);
+                }
+            }
+        }
+        let repaint = self.last_paint.map_or(paint, |last| last.union(paint));
+        (repaint.inflate(AA_PAD), paint)
+    }
+
     /// A card-content colour at `alpha`, scaled by the entrance fade: the whole
     /// card arrives as one unit and the first frame really is invisible.
     fn fade(&self, color: [u8; 3], alpha: f32) -> [u8; 4] {
@@ -148,7 +182,7 @@ pub(crate) fn test_frame(surface: (u32, u32)) -> Frame<'static> {
         layout,
         card_h: layout.empty_h(),
         content_h: layout.empty_h(),
-        last_card_bottom: 0.0,
+        last_paint: None,
         opacity: 1.0,
         theme,
         surfaces: Surfaces::resolve(

@@ -12,7 +12,7 @@ use std::env;
 use std::time::{Duration, Instant};
 
 use wayrun_core::wire::{Preview, ResultItem, TextFormat};
-use wayrun_ui::geom::Layout;
+use wayrun_ui::geom::{Layout, Rect};
 use wayrun_ui::present::{Presentation, RowMotion};
 use wayrun_ui::view::{Body, FieldView, FooterView, Frame, ListView, PanelView, PreviewView};
 
@@ -93,9 +93,7 @@ pub struct State {
     /// The exact ratio from `wp_fractional_scale_v1`: the buffer is
     /// `surface × this` and a viewport maps it back, so `scale` is not used.
     pub fractional: Option<f32>,
-    /// The bottom edge of the card drawn last. A settle repaint covers only the
-    /// card, so a shrink must restore the dim over the old edge too.
-    pub last_card_bottom: f32,
+    pub last_paint: Option<Rect>,
     /// Whether the last frame drew the split view, so entering or leaving it
     /// can retarget the height spring.
     split_drawn: bool,
@@ -135,7 +133,7 @@ impl State {
             surface: (1920, 1080),
             scale: 1,
             fractional: None,
-            last_card_bottom: 0.0,
+            last_paint: None,
             split_drawn: false,
             timing,
             hovered: None,
@@ -330,7 +328,7 @@ impl State {
             layout: self.presentation.frame_layout(now),
             card_h: self.presentation.card_height(),
             content_h: self.content_height(),
-            last_card_bottom: self.last_card_bottom,
+            last_paint: self.last_paint,
             opacity: self.presentation.entrance(now),
             theme: self.presentation.theme,
             surfaces: self.presentation.surfaces,
@@ -383,9 +381,9 @@ impl State {
 }
 
 #[cfg(test)]
-    use wayrun_core::wire::Action;
 mod tests {
     use super::*;
+    use wayrun_core::wire::Action;
 
     #[test]
     fn the_fractional_scale_overrides_the_integer_one() {

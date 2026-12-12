@@ -46,6 +46,17 @@ impl Rect {
         }
     }
 
+    pub fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            w: self.right().max(other.right()) - x,
+            h: self.bottom().max(other.bottom()) - y,
+        }
+    }
+
     /// The rectangle shrunk by `by` on every side, never past zero.
     pub fn inset(self, by: f32) -> Self {
         Self {
@@ -202,18 +213,6 @@ impl Layout {
             w: self.card_w(surface),
             h: card_h,
         }
-    }
-
-    /// What a settled repaint restores: the card, the hairline's AA rim, and the
-    /// union of the previous and current bottoms so a shrink erases the old rows.
-    pub fn card_repaint_rect(&self, surface: (u32, u32), card_h: f32, last_bottom: f32) -> Rect {
-        let card = self.card_rect(surface, card_h);
-        let bottom = card.bottom().max(last_bottom);
-        Rect {
-            h: bottom - card.y,
-            ..card
-        }
-        .inflate(AA_PAD)
     }
 
     pub fn field_rect(&self, surface: (u32, u32)) -> Rect {
@@ -521,7 +520,7 @@ mod tests {
         assert_eq!(footer.h, FOOTER_H);
 
         // a settled repaint carries the AA rim and the previous bottom
-        let repaint = l.card_repaint_rect(surface, 200.0, card.bottom());
+        let repaint = l.card_rect(surface, 200.0).union(card).inflate(AA_PAD);
         assert_eq!((repaint.x, repaint.y), (card.x - AA_PAD, card.y - AA_PAD));
         assert_eq!(repaint.bottom(), card.bottom() + AA_PAD);
         assert_eq!(repaint.h, card.h + 2.0 * AA_PAD);

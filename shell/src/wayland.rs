@@ -226,6 +226,7 @@ pub struct Shell {
     /// The retained frame must be laid down whole: a fresh pixmap, a scale or size
     /// change, or the entrance. A settled redraw repaints only the card.
     needs_full: bool,
+    last_draw_was_entrance: bool,
     exit: bool,
 }
 
@@ -309,6 +310,7 @@ impl Shell {
             frame_pending: false,
             needs_present: false,
             needs_full: true,
+            last_draw_was_entrance: false,
             exit: false,
         })
     }
@@ -362,6 +364,7 @@ impl Shell {
                 return self.layer.is_some();
             }
         }
+        self.icons.discard_queued();
         let font = &self.app.presentation.appearance.font;
         let scale = self.app.scale_factor();
         let icon_size = (font.icon() * scale).round() as u32;
@@ -389,9 +392,10 @@ impl Shell {
 
     /// A decoded icon came back from the worker: store it and repaint, so a row
     /// that asked for it stops drawing blank.
-    pub fn on_icon(&mut self, generation: u64, key: IconKey, icon: Option<Pixmap>) {
-        self.icons.insert(generation, key, icon);
-        self.redraw();
+    pub fn on_icon(&mut self, id: u64, key: IconKey, icon: Option<Pixmap>) {
+        if self.icons.insert(id, key, icon) {
+            self.redraw();
+        }
     }
 
     /// `theme.toml` changed on disk. Radius, alpha, row count and the font

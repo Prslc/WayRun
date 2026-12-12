@@ -14,6 +14,7 @@ impl Shell {
     }
 
     fn send_query(&mut self, change: app::QueryChange) {
+        self.icons.discard_queued();
         let now = Instant::now();
         let Some(search_id) = self.backend.search(&self.app.query) else {
             self.app.clear_search(now);
