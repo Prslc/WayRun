@@ -1,19 +1,20 @@
 use crate::system::icon::host_icon_spec;
-use crate::wire::{Preview, ResultItem};
+use crate::wire::{ActionItem, Preview, ResultItem};
 use rust_i18n::t;
+use serde_json::Value;
 
 /// A host `result` array as rows: icons resolved and `plugin` stamped as the
 /// actions' owner; `None` if unusable. Consumes the reply, so no row is cloned.
 pub(super) fn parse_result_items(
-    response: serde_json::Value,
+    response: Value,
     plugin: &str,
     icon: &str,
 ) -> Option<Vec<ResultItem>> {
-    let serde_json::Value::Object(mut object) = response else {
+    let Value::Object(mut object) = response else {
         return None;
     };
     let items = match object.remove("result")? {
-        serde_json::Value::Array(items) => items,
+        Value::Array(items) => items,
         _ => return None,
     };
     Some(parse_rows(items, plugin, icon))
@@ -21,18 +22,22 @@ pub(super) fn parse_result_items(
 
 /// One payload's rows with their icons, previews and actions resolved; a row
 /// that does not deserialize is dropped, never the payload.
-pub(super) fn parse_rows(
-    items: Vec<serde_json::Value>,
-    plugin: &str,
-    icon: &str,
-) -> Vec<ResultItem> {
-    let mut parsed: Vec<ResultItem> = items
-        .into_iter()
-        .filter_map(|item| serde_json::from_value(item).ok())
-        .collect();
+pub(super) fn parse_rows(items: Vec<Value>, plugin: &str, icon: &str) -> Vec<ResultItem> {
     let identity = host_icon_spec(icon);
-    let owner = plugin.to_string();
-    for item in &mut parsed {
+    let mut parsed = Vec::with_capacity(items.len());
+    for mut value in items {
+        let Some(row) = value.as_object_mut() else {
+            continue;
+        };
+        let actions = row.remove("actions");
+        let Ok(mut item) = serde_json::from_value::<ResultItem>(value) else {
+            continue;
+        };
+        if item.on_click.is_some()
+            && let Some(Value::Array(entries)) = actions
+        {
+            item.actions = parse_actions(entries, plugin);
+        }
         let spec = item.icon.as_deref().unwrap_or("");
         item.icon = resolve_item_icon(spec, identity.clone());
         // A preview is a file the host ships or plain text; the same icon rule
@@ -52,18 +57,48 @@ pub(super) fn parse_rows(
                 text.truncate(end);
             }
         }
-        for action in &mut item.actions {
-            action.icon = action.icon.as_deref().and_then(host_icon_spec);
-            // The core owns this field; whatever the host sent is ignored.
-            action.plugin = Some(owner.clone());
-        }
+        parsed.push(item);
     }
     parsed
 }
 
+fn parse_actions(entries: Vec<Value>, plugin: &str) -> Vec<ActionItem> {
+    entries
+        .into_iter()
+        .filter_map(|entry| parse_action(entry, plugin))
+        .collect()
+}
+
+/// Decode siblings independently. Only the core can assign scope and default
+/// markers, including on partial snapshots sent before decoration.
+fn parse_action(mut value: Value, plugin: &str) -> Option<ActionItem> {
+    let fields = value.as_object_mut()?;
+    fields.remove("plugin");
+    fields.remove("default");
+    let children = match fields.remove("children") {
+        Some(Value::Array(children)) => children,
+        None => Vec::new(),
+        _ => return None,
+    };
+    let mut entry: ActionItem = serde_json::from_value(value).ok()?;
+    match (&entry.action, children.is_empty()) {
+        (Some(_), true) => {}
+        (None, false) => {
+            entry.children = parse_actions(children, plugin);
+            if entry.children.is_empty() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    entry.plugin = Some(plugin.to_owned());
+    entry.icon = entry.icon.as_deref().and_then(host_icon_spec);
+    Some(entry)
+}
+
 /// A host's `search` error becomes one display-only row, so a plugin that raises
 /// is visible instead of indistinguishable from an empty result.
-pub(super) fn host_error(response: &serde_json::Value) -> Option<ResultItem> {
+pub(super) fn host_error(response: &Value) -> Option<ResultItem> {
     let error = response.get("error")?;
     let message = error
         .get("message")
@@ -123,6 +158,66 @@ mod tests {
         assert_eq!(resolve_item_icon("papirus:folder-open", None), None);
         assert_eq!(resolve_item_icon("firefox", None), None);
         assert_eq!(resolve_item_icon("builtin:power", None), None);
+    }
+
+    #[test]
+    fn partial_and_final_rows_scope_every_level_and_clear_host_defaults() {
+        let row = serde_json::json!({
+            "title": "row",
+            "on_click": {"type":"run","cmd":"x"},
+            "actions": [{
+                "title":"root", "default":true, "plugin":"other", "icon":"builtin:app",
+                "children":[{
+                    "title":"group", "default":true, "plugin":"other", "icon":"/tmp/group.svg",
+                    "children":[{
+                        "title":"leaf", "default":true, "plugin":"other", "icon":"firefox",
+                        "id":"details", "action":{"type":"plugin","plugin":"host","action":"show"}
+                    }]
+                }]
+            }]
+        });
+        let partial = parse_rows(vec![row.clone()], "host", "");
+        let final_rows =
+            parse_result_items(serde_json::json!({"result":[row]}), "host", "").unwrap();
+        assert_eq!(partial, final_rows);
+        let root = &partial[0].actions[0];
+        let group = &root.children[0];
+        let leaf = &group.children[0];
+        for entry in [root, group, leaf] {
+            assert_eq!(entry.plugin.as_deref(), Some("host"));
+            assert!(!entry.default);
+        }
+        assert_eq!(root.icon, None);
+        assert_eq!(group.icon.as_deref(), Some("/tmp/group.svg"));
+        assert_eq!(leaf.icon, None);
+        assert_eq!(leaf.id.as_deref(), Some("details"));
+        assert!(matches!(&leaf.action, Some(Action::Plugin { action, .. }) if action == "show"));
+    }
+
+    #[test]
+    fn invalid_entries_and_emptied_groups_leave_valid_siblings_intact() {
+        let valid = serde_json::json!({"title":"valid","action":{"type":"run","cmd":"x"}});
+        let response = serde_json::json!({"result":[
+            {"title":"row", "on_click":{"type":"run","cmd":"r"}, "actions":[
+                {"title":"both", "action":{"type":"run","cmd":"y"}, "children":[valid]},
+                {"title":"empty", "children":[]},
+                {"title":"purged", "children":[{"title":"missing command"}]},
+                {"title":"group", "children":[
+                    {"title":"broken", "action":{"type":"unknown"}},
+                    {"title":"invalid", "children":false},
+                    valid
+                ]}
+            ]},
+            {"title":"info", "actions":[valid]}
+        ]});
+        let rows = parse_result_items(response, "host", "").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].actions.len(), 1);
+        let group = &rows[0].actions[0];
+        assert_eq!(group.title, "group");
+        assert_eq!(group.children.len(), 1);
+        assert_eq!(group.children[0].title, "valid");
+        assert!(rows[1].actions.is_empty());
     }
 
     #[test]

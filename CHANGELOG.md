@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Nested plugin actions use the host's scope and accept only absolute icon
+  paths. Invalid entries are skipped individually. Each row marks at most
+  one executable action as its Enter default.
 - Searches time out after six seconds and discard held Enter presses. A
   stalled core can no longer build up an unlimited queue of shell requests.
   Expired commands and default changes still in the queue are discarded.

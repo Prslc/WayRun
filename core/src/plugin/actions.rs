@@ -50,24 +50,6 @@ fn attach_actions(
     actions.append(&mut plugin_actions);
     actions.append(&mut item.actions);
 
-    // An explicit scope belongs to a shared action; a missing one is the row's
-    // producer, which also scopes the default.
-    walk(&mut actions, &mut |action| {
-        if action.plugin.is_none() {
-            action.plugin = Some(owner.to_string());
-        }
-    });
-
-    // A remembered default elevates its action to Enter, whichever plugin the
-    // scope belongs to: a host's action is remembered under the host's id.
-    walk(&mut actions, &mut |action| {
-        action.default = action
-            .plugin
-            .as_deref()
-            .and_then(|plugin| defaults.get(plugin))
-            .is_some_and(|id| action.id.as_deref() == Some(id.as_str()));
-    });
-
     // The row's own command leads the panel when no plugin action already names
     // it; re-picking it takes the default back, and a lone command shows none.
     let named = actions
@@ -88,9 +70,18 @@ fn attach_actions(
         );
     }
 
-    // Core and plugin actions carry `builtin:` specs; a host action's icon is
-    // already absolute, so anything unresolved keeps no icon.
+    // Match the shell's depth-first Enter order, including when several
+    // scopes have a saved choice or an id occurs more than once.
+    let mut marked = false;
     walk(&mut actions, &mut |action| {
+        let scope = action.plugin.get_or_insert_with(|| owner.to_owned());
+        action.default = !marked
+            && action.action.is_some()
+            && action.children.is_empty()
+            && defaults
+                .get(scope)
+                .is_some_and(|id| action.id.as_ref() == Some(id));
+        marked |= action.default;
         action.icon = action
             .icon
             .as_deref()
@@ -455,6 +446,36 @@ mod tests {
             t!("action.open"),
             "the row command always leads"
         );
+    }
+
+    #[test]
+    fn only_the_first_matching_leaf_in_panel_order_is_default() {
+        let mut row = item("row", run("primary"));
+        let mut group = ActionItem {
+            title: "Group".into(),
+            action: None,
+            children: vec![file_action("First", "details", run("first"))],
+            icon: None,
+            id: Some("group".into()),
+            plugin: Some("shared".into()),
+            default: true,
+        };
+        let mut later = file_action("Later", "group", run("later"));
+        later.plugin = Some("shared".into());
+        let defaults = HashMap::from([
+            ("shared".into(), "group".into()),
+            ("owner".into(), "details".into()),
+        ]);
+        group
+            .children
+            .push(file_action("Duplicate", "details", run("second")));
+        attach_actions(&mut row, &defaults, "owner", vec![group, later]);
+
+        let group = &row.actions[1];
+        assert!(!group.default);
+        assert!(group.children[0].default);
+        assert!(!group.children[1].default);
+        assert!(!row.actions[2].default);
     }
 
     #[test]

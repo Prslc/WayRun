@@ -264,13 +264,18 @@ text. A theme name or a `builtin:` glyph is not a preview.
 An `actions` entry is either a command,
 `{"title": string, "action": Action, "icon"?: string}`, or a group,
 `{"title": string, "children": [ …entries… ]}`, which Enter opens as a further
-level of the action panel. Icons use the same resolution as a row's `icon`.
+level of the action panel. Host action icons at every level must be absolute
+file paths. The core skips malformed entries, including commands with
+nonempty children, and drops groups with no valid children. Valid siblings
+remain in their original order.
 
 An entry may also carry `id` (its stable kind), `plugin` (the plugin that
 produced the row, which scopes a remembered default) and `default` (true when
-Enter runs it). The core assigns `plugin` and `default`; a host's values for
-those are ignored. A host sets `id` on its own actions to make them defaultable,
-a grouped entry included.
+Enter runs it). The core assigns `plugin` and `default` at every level and
+ignores host-supplied values for these fields. Give each executable entry
+a stable `id` to let users make it the default, including inside a group.
+Groups only open submenus. If multiple entries match saved defaults, the
+first executable match in depth-first panel order wins.
 
 The built-in provider that produced a row adds its type-specific entries: a
 file reveal, a copy path, open in terminal, the system's other handlers for the
