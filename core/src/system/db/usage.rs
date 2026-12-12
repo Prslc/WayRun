@@ -1,19 +1,13 @@
+mod key;
+
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
 use super::with_db;
 use crate::wire::Action;
 
-/// Ranking identity. Keep the existing SQLite text encoding for saved history.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct UsageKey(String);
-
-impl From<&Action> for UsageKey {
-    fn from(action: &Action) -> Self {
-        Self(action.key())
-    }
-}
+pub(crate) use key::UsageKey;
 
 /// Bump one command's launch count.
 pub fn record(command: &Action) -> Result<()> {
@@ -58,15 +52,18 @@ fn counts_with(conn: &Connection, keys: &[Option<UsageKey>]) -> Result<HashMap<U
 }
 
 fn record_with(conn: &Connection, command: &Action) -> Result<()> {
-    // A copy is no re-launchable target, so it stays out of the counts.
-    if matches!(command, Action::Copy { .. }) {
-        return Ok(());
+    if let Some(key) = UsageKey::for_action(command) {
+        increment(conn, &key, 1)?;
     }
+    Ok(())
+}
+
+pub(super) fn increment(conn: &Connection, key: &UsageKey, count: u32) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO usage (on_click, count) VALUES (?1, 1)
-         ON CONFLICT(on_click) DO UPDATE SET count = count + 1",
+        "INSERT INTO usage (on_click, count) VALUES (?1, ?2)
+         ON CONFLICT(on_click) DO UPDATE SET count = min(count + excluded.count, ?3)",
     )?
-    .execute([UsageKey::from(command).0])?;
+    .execute(params![key.0, count, u32::MAX])?;
     Ok(())
 }
 
@@ -90,7 +87,7 @@ mod tests {
     fn count(conn: &Connection, command: &Action) -> u32 {
         conn.query_row(
             "SELECT count FROM usage WHERE on_click = ?1",
-            [command.key()],
+            [UsageKey::for_action(command).unwrap().0],
             |r| r.get(0),
         )
         .unwrap()
@@ -110,8 +107,8 @@ mod tests {
         )
         .unwrap();
         let command = run("firefox");
-        let key = UsageKey::from(&command);
-        let keys = [None, Some(UsageKey::from(&command))];
+        let key = UsageKey::for_action(&command).unwrap();
+        let keys = [None, UsageKey::for_action(&command)];
         assert_eq!(counts_with(&conn, &keys).unwrap()[&key], 7);
         record_with(&conn, &command).unwrap();
         assert_eq!(counts_with(&conn, &keys).unwrap()[&key], 8);
@@ -149,7 +146,7 @@ mod tests {
             record_with(&conn, &run(&format!("cmd{i}"))).unwrap();
         }
         let keys: Vec<_> = (0..COUNT_BATCH + 3)
-            .map(|i| Some(UsageKey::from(&run(&format!("cmd{i}")))))
+            .map(|i| UsageKey::for_action(&run(&format!("cmd{i}"))))
             .collect();
 
         let counts = counts_with(&conn, &keys).unwrap();

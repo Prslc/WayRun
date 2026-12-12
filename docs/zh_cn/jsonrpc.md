@@ -185,6 +185,10 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"command","params":{"plugin":"todo","ac
 
 `record` 会增加 `on_click` 所命名命令的启动次数。默认提供者的结果打平时，按启动次数排序。`copy` 命令不计入：它的值是复制的文本，不是可再次打开的目标。
 
+WayRun 将启动次数和默认回车动作保存在 `$XDG_STATE_HOME/wayrun/state.db`（默认路径为 `~/.local/state/wayrun/state.db`）。
+首次建库时，优先从 `~/.local/share/wayrun/state.db` 导入兼容记录，找不到时再读取同目录的 `usage.db`。
+旧文件保留在原处。不同标题下同一命令的启动次数会相加。遇到更高版本的数据库时，WayRun 会保留原库并停止迁移。
+
 ### 图标规范
 
 界面层收到的每个 `icon` 都是绝对路径，或启动器从内置集合绘制的 `builtin:<name>` 字形。

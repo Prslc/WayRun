@@ -70,7 +70,7 @@ pub enum SessionVerb {
 }
 
 impl Action {
-    /// Canonical key for the usage database; internal, never emitted.
+    /// In-memory command identity for matching shell rows across results.
     pub fn key(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }

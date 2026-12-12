@@ -274,6 +274,13 @@ An item without `on_click` is non-interactive, display only.
 the default providers' results where they otherwise tie. A `copy` command is
 exempt: its value is the copied text, not a target to re-open.
 
+WayRun stores counts and default Enter actions in
+`$XDG_STATE_HOME/wayrun/state.db` (by default `~/.local/state/wayrun/state.db`).
+On first initialization it imports compatible entries from
+`~/.local/share/wayrun/state.db`, falling back to `usage.db` in that directory.
+The source file stays in place. Counts for the same command across multiple
+titles are added together. A database from a newer schema is left intact.
+
 ### Icon specs
 
 Every `icon` the shell receives is an absolute path, or a `builtin:<name>` glyph

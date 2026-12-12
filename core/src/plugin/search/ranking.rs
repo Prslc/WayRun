@@ -10,7 +10,7 @@ use crate::system::db::usage::UsageKey;
 /// share one pass; a row with no command has no usage key.
 pub(super) fn usage_keys(rows: &[RankedRow]) -> Vec<Option<UsageKey>> {
     rows.iter()
-        .map(|(_, _, row)| row.item.on_click.as_ref().map(UsageKey::from))
+        .map(|(_, _, row)| row.item.on_click.as_ref().and_then(UsageKey::for_action))
         .collect()
 }
 
@@ -110,7 +110,7 @@ mod tests {
             ranked(Match::Exact, 2, "second"),
         ];
         // the usage table is keyed by the canonical action, not the command
-        let key = UsageKey::from(rows[1].2.item.on_click.as_ref().expect("clickable"));
+        let key = UsageKey::for_action(rows[1].2.item.on_click.as_ref().unwrap()).unwrap();
         let counts = HashMap::from([(key, 3)]);
         assert_eq!(merge(rows, &counts)[0].item.title, "second");
 
@@ -126,7 +126,7 @@ mod tests {
         let mut info = ranked(Match::Exact, 1, "info");
         info.2.item.on_click = None;
         let used = ranked(Match::Exact, 2, "used");
-        let key = UsageKey::from(used.2.item.on_click.as_ref().unwrap());
+        let key = UsageKey::for_action(used.2.item.on_click.as_ref().unwrap()).unwrap();
         let merged = merge(vec![info, used], &HashMap::from([(key, 1)]));
         assert_eq!(merged[0].item.title, "used");
         assert_eq!(merged[1].item.title, "info");
@@ -160,7 +160,7 @@ mod tests {
                 produced_row("builtin", "b", "p1"),
             ),
         ];
-        let key = UsageKey::from(rows[0].2.item.on_click.as_ref().expect("clickable"));
+        let key = UsageKey::for_action(rows[0].2.item.on_click.as_ref().unwrap()).unwrap();
         let counts = HashMap::from([(key, 100)]);
         assert_eq!(merge(rows, &counts)[0].item.title, "builtin");
     }
@@ -209,7 +209,8 @@ mod tests {
         let mut rows: Vec<_> = (0..SHOW_CAP)
             .map(|at| ranked(Match::Prefix, 0, &format!("row {at}")))
             .collect();
-        let frequent = UsageKey::from(rows[SHOW_CAP - 1].2.item.on_click.as_ref().unwrap());
+        let frequent =
+            UsageKey::for_action(rows[SHOW_CAP - 1].2.item.on_click.as_ref().unwrap()).unwrap();
         rows.push(ranked(Match::Exact, 1, "exact"));
 
         let merged = merge(rows, &HashMap::from([(frequent, u32::MAX)]));

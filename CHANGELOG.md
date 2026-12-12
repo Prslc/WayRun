@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- State database upgrades preserve compatible launch counts and default
+  actions. WayRun leaves databases from newer versions intact.
 - The action panel ignores attempts to run stale actions while a search is
   pending or the input method is composing text.
 - Long image preview sessions keep a bounded bitmap cache. Visible images
