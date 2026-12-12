@@ -13,6 +13,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     self, ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3,
 };
 
+use crate::app::Input;
 use wayrun_ui::render;
 
 use super::Shell;
@@ -191,8 +192,12 @@ impl Shell {
         self.ime_state.reset_focus(false);
     }
 
-    pub(super) fn ime_field_edited(&mut self) {
-        self.ime_state.cause = Some(ChangeCause::Other);
+    pub(super) fn ime_field_edited(&mut self, from_ime: bool) {
+        self.ime_state.cause = Some(if from_ime {
+            ChangeCause::InputMethod
+        } else {
+            ChangeCause::Other
+        });
     }
 
     pub(super) fn sync_ime(&mut self, update_cursor: bool) {
@@ -284,28 +289,18 @@ impl Shell {
     fn ime_done(&mut self, serial: u32) {
         self.ime_state.updates_deferred = serial != self.ime_state.serial;
         let (delete, commit, preedit) = self.pending.resolve();
-        let selection = (self.app.caret, self.app.anchor);
-        let edited = self.apply_staged(delete, commit);
-        if edited || selection != (self.app.caret, self.app.anchor) {
-            self.ime_state.cause = Some(ChangeCause::InputMethod);
-        }
-
-        match preedit {
-            PreeditAction::Set(preedit) => {
-                self.app.preedit_active = preedit.is_some();
-                self.app.preedit = preedit;
-            }
-            PreeditAction::Clear => {
-                self.app.preedit = None;
-                self.app.preedit_active = false;
-            }
-        }
-
-        // A commit is a query change like any keystroke, or the composition draws
-        // characters but never searches; the preedit stays out of `query`.
-        if edited {
-            self.query_changed();
-        }
+        let preedit = match preedit {
+            PreeditAction::Set(text) => text,
+            PreeditAction::Clear => None,
+        };
+        self.handle_input(
+            Input::Composition {
+                delete,
+                commit,
+                preedit,
+            },
+            Instant::now(),
+        );
 
         if self.ime_log {
             eprintln!(
@@ -313,21 +308,6 @@ impl Shell {
                 self.app.query, self.app.caret, self.app.preedit
             );
         }
-        self.redraw();
-    }
-
-    /// Apply what `done` staged for the query; whether the query changed.
-    fn apply_staged(&mut self, delete: Option<(u32, u32)>, commit: Option<String>) -> bool {
-        let query = self.app.query.clone();
-
-        if let Some((before, after)) = delete {
-            self.app.delete_surrounding(before, after);
-        }
-        if let Some(commit) = commit {
-            self.app.insert(&commit);
-        }
-
-        self.app.query != query
     }
 }
 

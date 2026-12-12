@@ -323,6 +323,9 @@ impl State {
             return MenuEnter::Nothing;
         };
         if entry.children.is_empty() {
+            if self.search.is_some() || self.preedit_active {
+                return MenuEnter::Nothing;
+            }
             let (Some(row), Some(command)) = (self.rows.get(menu.parent), entry.action.as_ref())
             else {
                 return MenuEnter::Nothing;

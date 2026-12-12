@@ -39,7 +39,7 @@ use crate::app::{self, State as Launcher};
 use crate::session::backend::{BackendClient, BackendEvent, RequestPoll};
 use crate::session::ipc;
 use crate::wayland::ime::{Pending, TextInputState};
-use wayrun_core::wire::{IconShape, ResultItem, SearchResults};
+use wayrun_core::wire::IconShape;
 use wayrun_ui::config::{AppearanceConfig, Mode};
 use wayrun_ui::icons::{IconCache, IconKey};
 use wayrun_ui::markdown::MarkdownCache;
@@ -202,7 +202,6 @@ pub struct Shell {
     format_chosen: bool,
     blur_sent: Option<(i32, i32, i32, i32)>,
     ime_state: TextInputState,
-    wheel_accum: f32,
     pending: Pending,
     icons: IconCache,
     text: TextEngine,
@@ -293,7 +292,6 @@ impl Shell {
             format_chosen: false,
             blur_sent: None,
             ime_state: TextInputState::default(),
-            wheel_accum: 0.0,
             pending: Pending::default(),
             icons: IconCache::new(icon_jobs),
             text: TextEngine::default(),
@@ -328,9 +326,16 @@ impl Shell {
                 payload,
                 final_payload,
             } => {
-                if !self.on_results(payload, final_payload) {
-                    return;
+                if self.layer.is_some() {
+                    self.handle_input(
+                        app::Input::Results {
+                            payload,
+                            final_payload,
+                        },
+                        Instant::now(),
+                    );
                 }
+                return;
             }
             BackendEvent::ImageReady(path) => {
                 self.icons.forget(&path);
@@ -350,20 +355,7 @@ impl Shell {
         self.redraw();
     }
 
-    /// A payload from the core; `final_payload` says whether the search ended.
-    fn on_results(&mut self, payload: SearchResults<Vec<ResultItem>>, final_payload: bool) -> bool {
-        let now = Instant::now();
-        if self.layer.is_none() {
-            return false;
-        }
-        match self.app.receive_results(payload, final_payload, now) {
-            app::ResultUpdate::Ignored => return false,
-            app::ResultUpdate::Applied => {}
-            app::ResultUpdate::Submit(launch) => {
-                self.launch_row(launch, now);
-                return self.layer.is_some();
-            }
-        }
+    fn warm_results(&mut self) {
         self.icons.discard_queued();
         let font = &self.app.presentation.appearance.font;
         let scale = self.app.scale_factor();
@@ -387,7 +379,6 @@ impl Shell {
                 }
             }
         }
-        true
     }
 
     /// A decoded icon came back from the worker: store it and repaint, so a row
@@ -417,16 +408,7 @@ impl Shell {
             return;
         }
 
-        // A single-line field, so a pasted newline would otherwise shape a
-        // second line inside it.
-        let text: String = text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        self.app.insert(text.trim());
-        self.ime_field_edited();
-        self.redraw();
-        self.query_changed();
+        self.handle_input(app::Input::Pasted(&text), Instant::now());
     }
 
     pub fn on_ipc(&mut self, command: ipc::Command) {

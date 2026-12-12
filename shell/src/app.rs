@@ -3,6 +3,7 @@ mod appearance;
 mod complete;
 mod cursor;
 mod edit;
+mod input;
 mod menu;
 mod row;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use self::menu::PanelKey;
 use self::row::ResultId;
 
 pub use self::cursor::{Cursor, Hover, whole_rows};
+pub use self::input::{Effect, FieldKey, Input, Navigation};
 pub use self::menu::{Menu, MenuEnter, effective_action};
 pub use self::row::{Launch, ResultUpdate};
 
@@ -104,7 +106,8 @@ pub struct State {
     /// The pointer's last position over the surface, so a moving list can
     /// re-derive the hover.
     pointer: Option<(f32, f32)>,
-    pub pointer_on_card: bool,
+    pointer_on_card: bool,
+    wheel_accum: f32,
     /// fcitx can deliver Enter while a preedit is live; Enter over composition
     /// must not launch a row.
     pub preedit_active: bool,
@@ -139,6 +142,7 @@ impl State {
             hovered: None,
             pointer: None,
             pointer_on_card: false,
+            wheel_accum: 0.0,
             preedit_active: false,
             caret_visible: true,
             caret_at: now,
@@ -359,6 +363,8 @@ impl State {
     }
 
     pub fn hidden(&mut self) {
+        self.wheel_accum = 0.0;
+        self.pointer_left();
         self.default_write = DefaultWrite::Idle;
         self.search = None;
         self.menu = None;

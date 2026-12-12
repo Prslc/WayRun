@@ -48,11 +48,14 @@ impl Cursor {
 }
 
 impl State {
-    /// The pointer position and the hover it implies; returns whether the hover changed.
-    pub fn hover_at(&mut self, x: f32, y: f32) -> bool {
-        self.pointer = Some((x, y));
+    pub(super) fn inside_card(&self, x: f32, y: f32) -> bool {
+        let card = self.layout().card_rect(self.surface, self.card_height());
+        x >= card.x && x <= card.right() && y >= card.y && y <= card.bottom()
+    }
+
+    pub(super) fn hit_at(&self, x: f32, y: f32) -> Option<Hover> {
         let layout = self.layout();
-        let hover = if let Some(menu) = &self.menu {
+        if let Some(menu) = &self.menu {
             layout
                 .action_at(
                     self.surface,
@@ -73,57 +76,26 @@ impl State {
                     y,
                 )
                 .map(Hover::Row)
-        };
-
-        if hover == self.hovered {
-            return false;
         }
-        self.hovered = hover;
-        true
     }
 
-    /// The pointer left the surface.
+    pub fn hover_at(&mut self, x: f32, y: f32) -> bool {
+        self.pointer = Some((x, y));
+        let previous = self.hovered;
+        self.resync_hover();
+        previous != self.hovered
+    }
+
     pub fn pointer_left(&mut self) {
         self.pointer = None;
         self.hovered = None;
+        self.pointer_on_card = false;
     }
 
-    /// Rows that move under a stationary pointer are different rows and fire no
-    /// enter/exit, so re-derive the hover.
+    /// Rows moving under a stationary pointer produce no enter or leave events.
     pub fn resync_hover(&mut self) {
-        let layout = self.layout();
-        let hit = self.pointer.and_then(|(x, y)| {
-            if let Some(menu) = &self.menu {
-                layout
-                    .action_at(
-                        self.surface,
-                        menu.cursor().first,
-                        menu.actions().len(),
-                        x,
-                        y,
-                    )
-                    .map(Hover::Action)
-            } else {
-                layout
-                    .row_at(
-                        self.surface,
-                        self.split(),
-                        self.cursor.first,
-                        self.rows.len(),
-                        x,
-                        y,
-                    )
-                    .map(Hover::Row)
-            }
-        });
-
-        match hit {
-            Some(hit) => self.hovered = Some(hit),
-            None if matches!(self.hovered, Some(Hover::Row(_) | Hover::Action(_))) => {
-                self.hovered = None
-            }
-            None => {}
-        }
+        self.hovered = self.pointer.and_then(|(x, y)| self.hit_at(x, y));
+        self.pointer_on_card = self.pointer.is_some_and(|(x, y)| self.inside_card(x, y));
     }
 
     /// Move the selection by whole rows (the wheel): the highlighted row is what

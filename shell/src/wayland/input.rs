@@ -6,8 +6,7 @@ use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
-use crate::app;
-use crate::session::clipboard;
+use crate::app::{FieldKey, Input, Navigation};
 use wayrun_ui::geom;
 
 use super::{Shell, ime};
@@ -20,171 +19,37 @@ impl Shell {
         if self.layer.is_none() {
             return;
         }
-        let control = self.modifiers.ctrl;
-        let selection = (self.app.caret, self.app.anchor);
-        // Shift extends a selection instead of collapsing it, and opens the
-        // action panel on Enter.
+        let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
-
-        if control {
-            match event.keysym {
-                Keysym::v => {
-                    // The read is blocking, so it happens on a worker thread and
-                    // comes back through `on_paste`.
-                    clipboard::read(&self.paste_jobs, self.paste_generation);
-                    return;
-                }
-                Keysym::a => {
-                    self.app.select_all();
-                    if selection != (self.app.caret, self.app.anchor) {
-                        self.ime_field_edited();
-                    }
-                    self.redraw();
-                    return;
-                }
-                // The shell owns no clipboard: Ctrl+C/X hand the selection to the
-                // core's `copy` verb, which writes it with `wl-copy`.
-                Keysym::c => {
-                    self.copy_selection();
-                    return;
-                }
-                Keysym::x => {
-                    if self.copy_selection() {
-                        self.app.delete_selection();
-                        self.ime_field_edited();
-                        self.redraw();
-                        self.query_changed();
-                    }
-                    return;
-                }
-                _ => {}
+        let input = match event.keysym {
+            Keysym::v if ctrl => Input::Paste,
+            Keysym::a if ctrl => Input::SelectAll,
+            Keysym::c if ctrl => Input::Copy { cut: false },
+            Keysym::x if ctrl => Input::Copy { cut: true },
+            Keysym::Escape => Input::Escape,
+            Keysym::Return | Keysym::KP_Enter => Input::Enter {
+                shift,
+                alt: self.modifiers.alt,
+            },
+            Keysym::Up => Input::Navigate(Navigation::Up),
+            Keysym::Down => Input::Navigate(Navigation::Down),
+            Keysym::Page_Up => Input::Navigate(Navigation::PageUp),
+            Keysym::Page_Down => Input::Navigate(Navigation::PageDown),
+            Keysym::Tab if shift || ctrl => return,
+            Keysym::Tab => Input::Complete,
+            Keysym::BackSpace => Input::Field(FieldKey::Backspace),
+            Keysym::Delete => Input::Field(FieldKey::Delete),
+            Keysym::Home => Input::Field(FieldKey::Home { extend: shift }),
+            Keysym::End => Input::Field(FieldKey::End { extend: shift }),
+            Keysym::Left => Input::Field(FieldKey::Left { extend: shift }),
+            Keysym::Right => Input::Field(FieldKey::Right { extend: shift }),
+            key if key.is_modifier_key() => return,
+            key => {
+                let text = typed_text(key, event.utf8.as_deref(), &self.modifiers);
+                Input::Field(text.map_or(FieldKey::Unhandled, FieldKey::Text))
             }
-        }
-
-        // The action panel owns the keyboard while open; a key it does not use
-        // dismisses it and falls through to the field.
-        if self.app.menu.is_some() {
-            match event.keysym {
-                Keysym::Escape => {
-                    // Escape leaves one submenu at a time, and the panel at the top.
-                    if self.app.menu_back() {
-                        self.retarget_panel(now);
-                    }
-                    return;
-                }
-                Keysym::Return | Keysym::KP_Enter if shift => {
-                    self.close_panel(now);
-                    return;
-                }
-                // Alt+Enter remembers the highlighted action as its plugin's
-                // default (or clears it). A non-defaultable action is ignored.
-                Keysym::Return | Keysym::KP_Enter if self.modifiers.alt => {
-                    self.toggle_default();
-                    return;
-                }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.menu_enter(now);
-                    return;
-                }
-                Keysym::Up => {
-                    self.app.menu_up();
-                    self.redraw();
-                    return;
-                }
-                Keysym::Down => {
-                    self.app.menu_down();
-                    self.redraw();
-                    return;
-                }
-                Keysym::Page_Up => {
-                    self.app.menu_page_up();
-                    self.redraw();
-                    return;
-                }
-                Keysym::Page_Down => {
-                    self.app.menu_page_down();
-                    self.redraw();
-                    return;
-                }
-                // Completion belongs to the field, not the open panel.
-                Keysym::Tab => return,
-                // A modifier on its own is not a command. Closing here would let
-                // the Shift of a Shift+Enter undo the close it is part of.
-                _ if event.keysym.is_modifier_key() => return,
-                _ => self.close_panel(now),
-            }
-        }
-
-        // `redraw` is "something visible changed"; `edited` is narrower, and only
-        // a query change may send a search, so navigation never re-searches.
-        let mut redraw = true;
-        let mut edited = false;
-        match event.keysym {
-            Keysym::Escape => {
-                self.dismiss(now);
-                return;
-            }
-            Keysym::Return | Keysym::KP_Enter => {
-                if shift {
-                    self.open_panel(now);
-                } else if let Some(launch) = self.app.submit_row() {
-                    self.launch_row(launch, now);
-                }
-                return;
-            }
-            Keysym::BackSpace => {
-                let before = self.app.query.len();
-                self.app.backspace();
-                edited = self.app.query.len() != before;
-            }
-            Keysym::Delete => {
-                let before = self.app.query.len();
-                self.app.delete();
-                edited = self.app.query.len() != before;
-            }
-            Keysym::Home if shift => self.app.extend_home(),
-            Keysym::Home => self.app.home(),
-            Keysym::End if shift => self.app.extend_end(),
-            Keysym::End => self.app.end(),
-            Keysym::Left if shift => self.app.extend_left(),
-            Keysym::Left => self.app.left(),
-            Keysym::Right if shift => self.app.extend_right(),
-            Keysym::Right => self.app.right(),
-            Keysym::Up => self.app.up(),
-            Keysym::Down => self.app.down(),
-            Keysym::Page_Up => self.app.page_up(),
-            Keysym::Page_Down => self.app.page_down(),
-            Keysym::Tab => {
-                if shift || control || self.app.preedit_active {
-                    redraw = false;
-                } else {
-                    edited = self.app.complete();
-                    redraw = edited;
-                }
-            }
-            _ => {
-                redraw = false;
-                if let Some(text) = typed_text(event.keysym, event.utf8.as_deref(), &self.modifiers)
-                {
-                    self.app.insert(text);
-                    redraw = true;
-                    edited = true;
-                }
-            }
-        }
-
-        if redraw {
-            if edited || selection != (self.app.caret, self.app.anchor) {
-                self.ime_field_edited();
-            }
-            // A key press restarts the caret's flash.
-            self.app.caret_visible = true;
-            self.app.caret_at = now;
-            self.redraw();
-            if edited {
-                self.query_changed();
-            }
-        }
+        };
+        self.handle_input(input, now);
     }
 }
 
@@ -329,98 +194,22 @@ impl PointerHandler for Shell {
         events: &[PointerEvent],
     ) {
         let now = Instant::now();
-        let mut redraw = false;
-
         for event in events {
             if self.layer.is_none() {
                 return;
             }
-            let inside_card = {
-                let card = self
-                    .app
-                    .layout()
-                    .card_rect(self.app.surface, self.app.card_height());
-                let (x, y) = (event.position.0 as f32, event.position.1 as f32);
-                x >= card.x && x <= card.right() && y >= card.y && y <= card.bottom()
-            };
-
-            match event.kind {
+            let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+            let input = match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    if self
-                        .app
-                        .hover_at(event.position.0 as f32, event.position.1 as f32)
-                    {
-                        redraw = true;
-                    }
-                    self.app.pointer_on_card = inside_card;
+                    Input::Hover(x, y)
                 }
-                PointerEventKind::Leave { .. } => {
-                    self.app.pointer_left();
-                    self.app.pointer_on_card = false;
-                    redraw = true;
-                }
-                PointerEventKind::Press { button, .. } => {
-                    if button != 0x110 {
-                        // only BTN_LEFT is a click
-                        continue;
-                    }
-                    if self.app.menu.is_some() {
-                        let (first, count) = self
-                            .app
-                            .menu
-                            .as_ref()
-                            .map(|menu| (menu.cursor().first, menu.actions().len()))
-                            .unwrap_or_default();
-                        if let Some(index) = self.app.layout().action_at(
-                            self.app.surface,
-                            first,
-                            count,
-                            event.position.0 as f32,
-                            event.position.1 as f32,
-                        ) {
-                            self.app.menu_select(index);
-                            self.menu_enter(now);
-                            return;
-                        }
-                        if inside_card {
-                            // the panel swallows a press that is not on an action
-                            return;
-                        }
-                        self.dismiss(now);
-                        return;
-                    }
-
-                    let row = self.app.layout().row_at(
-                        self.app.surface,
-                        self.app.split(),
-                        self.app.cursor.first,
-                        self.app.rows.len(),
-                        event.position.0 as f32,
-                        event.position.1 as f32,
-                    );
-                    match row {
-                        Some(row) => {
-                            if let Some(launch) = self.app.click_row(row) {
-                                self.launch_row(launch, now);
-                            }
-                            return;
-                        }
-                        None if inside_card => {
-                            // a press inside the card is swallowed: it must not
-                            // reach the backdrop's dismiss
-                        }
-                        None => {
-                            self.dismiss(now);
-                            return;
-                        }
-                    }
+                PointerEventKind::Leave { .. } => Input::Leave,
+                PointerEventKind::Press { button: 0x110, .. } => {
+                    self.handle_input(Input::Click(x, y), now);
+                    return;
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    if !self.app.pointer_on_card {
-                        continue;
-                    }
-                    // niri sends both halves of a notch: prefer the
-                    // high-resolution one and let the pixel remainder carry.
+                    // A compositor may send both halves of a notch. Count it once.
                     let rows = if vertical.value120 != 0 {
                         vertical.value120 as f32 / 120.0
                     } else if vertical.discrete != 0 {
@@ -428,22 +217,11 @@ impl PointerHandler for Shell {
                     } else {
                         vertical.absolute as f32 / WHEEL_ROW_PX
                     };
-                    let whole = app::whole_rows(&mut self.wheel_accum, rows);
-                    if whole != 0 {
-                        if self.app.menu.is_some() {
-                            self.app.menu_scroll(whole);
-                        } else {
-                            self.app.scroll(whole);
-                        }
-                        redraw = true;
-                    }
+                    Input::Wheel(rows)
                 }
-                _ => {}
-            }
-        }
-
-        if redraw {
-            self.redraw();
+                _ => continue,
+            };
+            self.handle_input(input, now);
         }
     }
 }
