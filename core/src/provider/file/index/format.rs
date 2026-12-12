@@ -6,7 +6,7 @@ use std::str::from_utf8;
 
 /// The index cache's magic and format version; either mismatch rebuilds.
 pub(super) const MAGIC: [u8; 4] = *b"WRFI";
-pub(super) const FORMAT_VERSION: u32 = 4;
+pub(super) const FORMAT_VERSION: u32 = 5;
 /// The header before the tables, all little-endian: magic, version, dir_count,
 /// file_count, names_len, home_len, paths_len, exclude hash.
 pub(super) const HEADER: usize = 36;
@@ -17,7 +17,7 @@ pub(super) const H_NAMES: usize = H_FILES + 4;
 pub(super) const H_HOME: usize = H_NAMES + 4;
 pub(super) const H_PATHS: usize = H_HOME + 4;
 pub(super) const H_EXCLUDE: usize = H_PATHS + 4;
-/// The directory record: parent, name offset and length, depth (32-bit each),
+/// The directory record: parent, name span, depth with a failure flag (32-bit each),
 /// ns mtime (64-bit), then the lowered path's offset and length (32-bit each).
 pub(super) const DIR_REC: usize = 32;
 pub(super) const D_PARENT: usize = 0;
@@ -27,6 +27,7 @@ pub(super) const D_DEPTH: usize = D_NAME_LEN + 4;
 pub(super) const D_MTIME: usize = D_DEPTH + 4;
 pub(super) const D_PATH_OFF: usize = D_MTIME + 8;
 pub(super) const D_PATH_LEN: usize = D_PATH_OFF + 4;
+const LISTING_FAILED: u32 = 1 << 31;
 /// The file record: directory slot, name offset, name length (32-bit each).
 pub(super) const FILE_REC: usize = 12;
 pub(super) const F_DIR: usize = 0;
@@ -61,6 +62,7 @@ pub(super) struct Index<'a> {
 pub(super) struct DirRec<'a> {
     pub parent: u32,
     pub depth: u32,
+    pub listing_failed: bool,
     pub mtime_ns: i64,
     pub name: &'a [u8],
     pub path_lower: &'a str,
@@ -119,9 +121,11 @@ impl<'a> Index<'a> {
 
     pub(super) fn dir(&self, i: u32) -> DirRec<'a> {
         let rec = self.rec(self.dirs, i, DIR_REC);
+        let depth = u32_at(rec, D_DEPTH);
         DirRec {
             parent: u32_at(rec, D_PARENT),
-            depth: u32_at(rec, D_DEPTH),
+            depth: depth & !LISTING_FAILED,
+            listing_failed: depth & LISTING_FAILED != 0,
             mtime_ns: i64::from_le_bytes(rec[D_MTIME..D_MTIME + 8].try_into().unwrap()),
             name: self.name(u32_at(rec, D_NAME_OFF), u32_at(rec, D_NAME_LEN)),
             path_lower: self.path_lower(u32_at(rec, D_PATH_OFF), u32_at(rec, D_PATH_LEN)),
@@ -134,6 +138,10 @@ impl<'a> Index<'a> {
             dir: u32_at(rec, F_DIR),
             name: self.name(u32_at(rec, F_NAME_OFF), u32_at(rec, F_NAME_LEN)),
         }
+    }
+
+    pub(super) fn file_dir(&self, i: u32) -> u32 {
+        u32_at(self.rec(self.files, i, FILE_REC), F_DIR)
     }
 
     /// A record's bytes, or a zeroed one when the index is short: a corrupt
@@ -259,6 +267,7 @@ pub(super) struct DirOut {
     pub name_off: u32,
     pub name_len: u32,
     pub depth: u32,
+    pub listing_failed: bool,
     pub mtime_ns: i64,
     pub path_off: u32,
     pub path_len: u32,
@@ -272,7 +281,12 @@ impl DirOut {
         rec[D_PARENT..D_PARENT + 4].copy_from_slice(&self.parent.to_le_bytes());
         rec[D_NAME_OFF..D_NAME_OFF + 4].copy_from_slice(&self.name_off.to_le_bytes());
         rec[D_NAME_LEN..D_NAME_LEN + 4].copy_from_slice(&self.name_len.to_le_bytes());
-        rec[D_DEPTH..D_DEPTH + 4].copy_from_slice(&self.depth.to_le_bytes());
+        let depth = if self.listing_failed {
+            self.depth | LISTING_FAILED
+        } else {
+            self.depth
+        };
+        rec[D_DEPTH..D_DEPTH + 4].copy_from_slice(&depth.to_le_bytes());
         rec[D_MTIME..D_MTIME + 8].copy_from_slice(&self.mtime_ns.to_le_bytes());
         rec[D_PATH_OFF..D_PATH_OFF + 4].copy_from_slice(&self.path_off.to_le_bytes());
         rec[D_PATH_LEN..D_PATH_LEN + 4].copy_from_slice(&self.path_len.to_le_bytes());
@@ -352,7 +366,7 @@ mod tests {
     fn the_record_layouts_are_the_documented_bytes() {
         let head = header_bytes(1, 2, 3, 4, 5, 6);
         assert_eq!(head.len(), HEADER);
-        assert_eq!(&head[0..8], b"WRFI\x04\0\0\0");
+        assert_eq!(&head[0..8], b"WRFI\x05\0\0\0");
         assert_eq!(u32_at(&head, H_DIRS), 1);
         assert_eq!(u32_at(&head, H_FILES), 2);
         assert_eq!(u32_at(&head, H_NAMES), 3);
@@ -365,6 +379,7 @@ mod tests {
             name_off: 2,
             name_len: 3,
             depth: 4,
+            listing_failed: true,
             mtime_ns: 5,
             path_off: 6,
             path_len: 7,
@@ -373,8 +388,8 @@ mod tests {
         assert_eq!(
             dir.bytes(),
             [
-                1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0,
-                7, 0, 0, 0
+                1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 128, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0,
+                0, 7, 0, 0, 0
             ]
         );
 
@@ -431,7 +446,7 @@ mod tests {
         assert!(Index::parse(&bad_magic, home).is_none());
 
         let mut bad_version = bytes.clone();
-        bad_version[4..8].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+        bad_version[4..8].copy_from_slice(&(FORMAT_VERSION - 1).to_le_bytes());
         assert!(Index::parse(&bad_version, home).is_none());
 
         assert!(Index::parse(&bytes, Path::new("/nonexistent-home")).is_none());

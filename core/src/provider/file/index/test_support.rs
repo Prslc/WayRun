@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use crate::provider::file::index::builder::build;
 use crate::provider::file::index::format::{Index, layout_ok};
@@ -40,4 +41,13 @@ pub(super) fn summaries(items: &[ResultItem]) -> Vec<String> {
         .iter()
         .map(|item| item.summary.clone().unwrap_or_default())
         .collect()
+}
+
+pub(super) fn search_in(
+    index: &Index,
+    query: &str,
+    want_dir: bool,
+    name_only: bool,
+) -> Vec<ResultItem> {
+    super::scan::search_in(index, query, want_dir, name_only, &AtomicBool::new(false))
 }

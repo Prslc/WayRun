@@ -130,6 +130,9 @@ pub fn reload() -> bool {
     if **guard == *new {
         return false;
     }
+    if guard.files != new.files {
+        crate::provider::file::index::sync_files(&new.files);
+    }
     *guard = new;
     true
 }

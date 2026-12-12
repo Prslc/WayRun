@@ -3,6 +3,7 @@ use std::collections::BinaryHeap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
@@ -97,13 +98,20 @@ impl Top {
 fn scan_chunk<S>(
     start: u32,
     end: u32,
+    cancelled: &AtomicBool,
     init: &impl Fn() -> S,
     scan: &impl Fn(&mut S, u32, &mut Top),
 ) -> Vec<(u32, u32)> {
     let mut scratch = init();
     let mut top = Top::default();
-    for i in start..end {
-        scan(&mut scratch, i, &mut top);
+    const CANCEL_BATCH: u32 = 256;
+    for start in (start..end).step_by(CANCEL_BATCH as usize) {
+        if cancelled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        for i in start..start.saturating_add(CANCEL_BATCH).min(end) {
+            scan(&mut scratch, i, &mut top);
+        }
     }
     top.into_candidates()
 }
@@ -121,13 +129,18 @@ fn merge_chunks(chunks: impl IntoIterator<Item = Vec<(u32, u32)>>) -> Vec<(u32, 
 /// threads; merging by (score, earlier position) keeps it thread-count-proof.
 fn scan_top<S>(
     n: u32,
+    cancelled: &AtomicBool,
     init: impl Fn() -> S + Sync,
     scan: impl Fn(&mut S, u32, &mut Top) + Sync,
 ) -> Vec<(u32, u32)> {
     let threads = threads_for(n);
-    merge_chunks(par_chunks(n, threads, |start, end| {
-        scan_chunk(start, end, &init, &scan)
-    }))
+    let chunks = par_chunks(n, threads, |start, end| {
+        scan_chunk(start, end, cancelled, &init, &scan)
+    });
+    if cancelled.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    merge_chunks(chunks)
 }
 
 /// The bits a path-mode row's bloom must carry: every token's bigrams, OR'd in
@@ -153,6 +166,7 @@ pub(super) fn search_in(
     query_lower: &str,
     want_dir: bool,
     name_only: bool,
+    cancelled: &AtomicBool,
 ) -> Vec<ResultItem> {
     let query_bytes = query_lower.as_bytes();
     let tier = |name: &[u8]| -> u32 {
@@ -170,6 +184,7 @@ pub(super) fn search_in(
         let name_mask = bloom64(query_bytes);
         scan_top(
             index.dir_count,
+            cancelled,
             || (),
             |_, i, top| {
                 // the stored path ends with the dir's own name, so its bloom
@@ -186,6 +201,7 @@ pub(super) fn search_in(
         let tokens: Vec<&str> = query_lower.split_whitespace().collect();
         scan_top(
             index.dir_count,
+            cancelled,
             || (),
             |_, i, top| {
                 if index.dir_bloom(i) & token_mask128 != token_mask128 {
@@ -206,6 +222,7 @@ pub(super) fn search_in(
         let name_mask = bloom64(query_bytes);
         scan_top(
             index.file_count,
+            cancelled,
             || (),
             |_, i, top| {
                 if index.file_bloom(i) & name_mask != name_mask {
@@ -222,26 +239,33 @@ pub(super) fn search_in(
     } else {
         let (token_mask64, _) = path_masks(query_lower);
         let tokens: Vec<&str> = query_lower.split_whitespace().collect();
-        scan_top(index.file_count, String::new, |name_lower, i, top| {
-            let rec = index.file(i);
-            let halves = index.file_bloom(i) | fold128(index.dir_bloom(rec.dir));
-            if halves & token_mask64 != token_mask64 {
-                return;
-            }
-            let dir = index.dir(rec.dir);
-            let name = String::from_utf8_lossy(rec.name);
-            name_lower.clear();
-            push_lowered(name_lower, &name);
-            let score = score_split_path(
-                &name,
-                dir.path_lower,
-                name_lower,
-                query_lower,
-                &tokens,
-                dir.depth as usize + 1,
-            );
-            top.offer(score, i);
-        })
+        scan_top(
+            index.file_count,
+            cancelled,
+            String::new,
+            |name_lower, i, top| {
+                let dir = index.file_dir(i);
+                if token_mask64 != 0 {
+                    let halves = index.file_bloom(i) | fold128(index.dir_bloom(dir));
+                    if halves & token_mask64 != token_mask64 {
+                        return;
+                    }
+                }
+                let dir = index.dir(dir);
+                let name = String::from_utf8_lossy(index.file(i).name);
+                name_lower.clear();
+                push_lowered(name_lower, &name);
+                let score = score_split_path(
+                    &name,
+                    dir.path_lower,
+                    name_lower,
+                    query_lower,
+                    &tokens,
+                    dir.depth as usize + 1,
+                );
+                top.offer(score, i);
+            },
+        )
     };
 
     let mut path = PathBuf::new();
@@ -264,8 +288,11 @@ pub(super) fn search_in(
 mod tests {
     use super::*;
     use crate::provider::file::index::MAX_ENTRIES;
-    use crate::provider::file::index::test_support::{build_ok, parsed, summaries, write};
+    use crate::provider::file::index::test_support::{
+        build_ok, parsed, search_in, summaries, write,
+    };
     use std::fs;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn an_index_round_trip_finds_a_path_any_depth() {
@@ -344,8 +371,31 @@ mod tests {
         let mut expected = serial.into_candidates();
         expected.sort_by_key(|&(score, position)| (Reverse(score), position));
 
-        let scanned = scan_top(n, || (), |_, i, top| top.offer(score(i), i));
+        let scanned = scan_top(
+            n,
+            &AtomicBool::new(false),
+            || (),
+            |_, i, top| top.offer(score(i), i),
+        );
         assert_eq!(scanned, expected);
+    }
+
+    #[test]
+    fn cancellation_stops_a_scan_before_the_next_batch() {
+        let cancelled = AtomicBool::new(false);
+        let visited = AtomicUsize::new(0);
+        let scanned = scan_top(
+            4096,
+            &cancelled,
+            || (),
+            |_, i, top| {
+                visited.fetch_add(1, Ordering::Relaxed);
+                top.offer(1, i);
+                cancelled.store(true, Ordering::Relaxed);
+            },
+        );
+        assert!(scanned.is_empty());
+        assert!(visited.load(Ordering::Relaxed) < 4096);
     }
 
     #[test]

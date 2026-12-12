@@ -88,9 +88,9 @@ async fn apply(new_config: Config) {
     // The index exists only for `f`/`d`; with both gone, leave no cache behind.
     let index_enabled = owns_index(&entries);
     *CONFIG.write().await = new_config;
-    *REGISTRY.write().await = entries;
+    let mut registry = REGISTRY.write().await;
     crate::provider::file::index::sync_enabled(index_enabled);
-    crate::provider::file::index::settings_changed();
+    *registry = entries;
     REGISTRY_READY.store(true, Ordering::Release);
 }
 

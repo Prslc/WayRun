@@ -1,8 +1,8 @@
 use std::cmp::Reverse;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
 use walkdir::WalkDir;
 
 use crate::config::Files;
@@ -73,6 +73,7 @@ pub(super) fn quick_search(
     want_dir: bool,
     name_only: bool,
     files: &Files,
+    cancelled: &AtomicBool,
 ) -> Vec<crate::wire::ResultItem> {
     let roots = user_roots(home);
     let user_dirs: Vec<String> = roots
@@ -93,19 +94,23 @@ pub(super) fn quick_search(
             continue;
         }
 
-        let walker = WalkDir::new(root)
-            .max_depth(FALLBACK_DEPTH)
-            .into_iter()
-            .filter_entry(|e| {
-                keep_entry(
-                    &e.file_name().to_string_lossy(),
-                    e.depth(),
-                    &files.exclude,
-                    &user_dirs,
-                )
-            });
-
-        for entry in walker.filter_map(Result::ok) {
+        let mut walker = WalkDir::new(root).max_depth(FALLBACK_DEPTH).into_iter();
+        while let Some(entry) = walker.next() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let Ok(entry) = entry else { continue };
+            if !keep_entry(
+                &entry.file_name().to_string_lossy(),
+                entry.depth(),
+                &files.exclude,
+                &user_dirs,
+            ) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
             let ft = entry.file_type();
             let is_dir = ft.is_dir();
             if (!is_dir && !ft.is_file()) || is_dir != want_dir {
@@ -142,6 +147,9 @@ pub(super) fn quick_search(
         }
     }
 
+    if cancelled.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     // Rows only for the survivors: `entry_item` builds a gio URI and looks up a
     // MIME icon, work the discarded rest of `MATCH_CAP` would waste.
     scored.sort_by_key(|a| Reverse(a.0));
@@ -203,13 +211,18 @@ mod tests {
         fs::write(deep.join("deep.txt"), "x").unwrap();
 
         let files = Files::default();
-        let found = quick_search(dir.path(), "shallow.txt", false, true, &files);
+        let cancelled = AtomicBool::new(false);
+        let found = quick_search(dir.path(), "shallow.txt", false, true, &files, &cancelled);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].title, "shallow.txt");
 
         assert!(
-            quick_search(dir.path(), "deep.txt", false, true, &files).is_empty(),
+            quick_search(dir.path(), "deep.txt", false, true, &files, &cancelled).is_empty(),
             "one level past the fallback depth is out of reach"
+        );
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(
+            quick_search(dir.path(), "shallow.txt", false, true, &files, &cancelled).is_empty()
         );
     }
 }
