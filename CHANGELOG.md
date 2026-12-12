@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-12
+
+### Added
+
+- `[layout].preview_ratio` in `theme.toml` sets the fraction of the card's
+  content width used by the split preview (0.3–0.7).
+- Streaming JSON-RPC clients can pass a `search_id` to match intermediate
+  and final results to a query. Omitting it keeps the existing array format.
+
 ### Changed
 
 - A search refresh waits up to 16 ms to paint the edit and new results
@@ -15,14 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The launcher shows only the final results of a streaming search.
 - The launcher hides immediately after queuing a launch. A non-resident
   launcher waits up to six seconds for command replies before exiting.
-- JSON-RPC `command` requests report detected execution failures with error
-  `-32000`. Successful requests still return `null`.
-- A split preview now always uses the full `max_rows` body height: a short
-  result list leaves the band below its rows blank and the preview pane gets
-  the whole body, instead of the card growing down to fit the pane.
-- The split preview column takes 56% of the card's content width (up from
-  46%), so the preview is wider than the result list and text wraps less.
-  `theme.toml`'s `[layout].preview_ratio` (0.3–0.7) sets the share.
+- JSON-RPC `command` requests report execution failures with error `-32000`.
+  A `default` request reports storage failures with error `-32001`. Both
+  return `null` on success.
+- Split previews use the full `max_rows` body height even for short lists.
+  The default preview width grows from 46% to 56% of the content width.
 
 ### Fixed
 
@@ -1022,7 +1028,8 @@ and, with `--core`, the backend service.
 - Resident mode over `$XDG_RUNTIME_DIR/wayrun.sock` for zero cold-start
   (`wayrun toggle`).
 
-[Unreleased]: https://github.com/Prslc/WayRun/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Prslc/WayRun/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Prslc/WayRun/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Prslc/WayRun/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Prslc/WayRun/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Prslc/WayRun/compare/v0.9.0...v0.10.0

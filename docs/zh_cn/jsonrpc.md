@@ -153,7 +153,7 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"command","params":{"plugin":"todo","ac
 {"jsonrpc":"2.0","method":"partial","params":{"id":17,"rows":[ … ]}}
 ```
 
-`rows` 是与应答结构相同的结果项数组，`id` 是请求自己的 id。后端会检查每条宿主应答的 `jsonrpc`、请求 id 和消息结构。每条有效通知替换屏幕上的结果行。最终应答为准，并结束搜索。支持流式的宿主只在收到 `stream` 时发送这些通知。
+`rows` 是与应答结构相同的结果项数组，`id` 是请求自己的 id。后端会检查每条宿主应答的 `jsonrpc`、请求 id 和消息结构。每条 `partial` 通知都为流式客户端提供当前的完整结果。启动器只显示最终应答中的结果。后端省略 `stream` 时，宿主只发送最终应答。
 
 ## 结果项
 
