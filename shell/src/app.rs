@@ -11,7 +11,7 @@ mod test_support;
 use std::env;
 use std::time::{Duration, Instant};
 
-use wayrun_core::wire::{ActionItem, Preview, ResultItem, TextFormat};
+use wayrun_core::wire::{Preview, ResultItem, TextFormat};
 use wayrun_ui::geom::Layout;
 use wayrun_ui::present::{Presentation, RowMotion};
 use wayrun_ui::view::{Body, FieldView, FooterView, Frame, ListView, PanelView, PreviewView};
@@ -28,9 +28,16 @@ pub const CARET_BLINK_MS: u64 = 500;
 /// How long a search may run before the footer says it is still working.
 pub const SEARCH_LOADING_DELAY: Duration = Duration::from_millis(150);
 
-pub enum QueryChange<'a> {
+pub enum QueryChange {
     Edit,
-    RefreshPanel(&'a ActionItem),
+    RefreshPanel,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DefaultUpdate {
+    Ignored,
+    Unconfirmed,
+    Refresh,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +53,14 @@ struct PendingSearch {
     held_query: Option<String>,
     /// Keystrokes inside one wait share the footer's loading clock.
     started: Instant,
+}
+
+#[derive(Default)]
+enum DefaultWrite {
+    #[default]
+    Idle,
+    Pending(u64),
+    Unconfirmed,
 }
 
 pub struct State {
@@ -67,6 +82,7 @@ pub struct State {
     /// The panel's row and entry, held across the re-emit a panel action sends,
     /// so the panel comes back where the user left it instead of dropping.
     panel_resume: Option<(ResultId, PanelKey)>,
+    default_write: DefaultWrite,
     /// The appearance and motion state a frame is drawn from.
     pub presentation: Presentation,
     /// The layer surface's logical size.
@@ -114,6 +130,7 @@ impl State {
             row_motion: Vec::new(),
             menu: None,
             panel_resume: None,
+            default_write: DefaultWrite::Idle,
             presentation: Presentation::new(reduced_env),
             surface: (1920, 1080),
             scale: 1,
@@ -188,18 +205,20 @@ impl State {
 
     /// A cancelled or unsent query has no reply to wait for.
     pub fn clear_search(&mut self, now: Instant) {
+        self.default_write = DefaultWrite::Idle;
         self.cancel_panel_resume();
         self.apply_results(Vec::new(), now);
     }
 
-    pub fn query_sent(&mut self, change: QueryChange<'_>, id: u64, now: Instant) -> QueryUpdate {
+    pub fn query_sent(&mut self, change: QueryChange, id: u64, now: Instant) -> QueryUpdate {
         if self.query.is_empty() {
             self.clear_search(now);
             return QueryUpdate::Cleared;
         }
+        self.default_write = DefaultWrite::Idle;
         match change {
             QueryChange::Edit => self.cancel_panel_resume(),
-            QueryChange::RefreshPanel(action) => self.keep_panel(action),
+            QueryChange::RefreshPanel => self.keep_panel(),
         }
         if self.search_sent(id, now) {
             QueryUpdate::Started
@@ -287,6 +306,8 @@ impl State {
             loading,
             has_actions: selected_row.is_some_and(|row| !row.actions.is_empty()),
             can_default: self.selected_default().is_some(),
+            saving_default: self.saving_default(),
+            default_unconfirmed: matches!(self.default_write, DefaultWrite::Unconfirmed),
             is_default: self
                 .menu
                 .as_ref()
@@ -321,6 +342,7 @@ impl State {
     }
 
     pub fn shown(&mut self, now: Instant) {
+        self.default_write = DefaultWrite::Idle;
         self.query.clear();
         self.caret = 0;
         self.anchor = None;
@@ -339,6 +361,7 @@ impl State {
     }
 
     pub fn hidden(&mut self) {
+        self.default_write = DefaultWrite::Idle;
         self.search = None;
         self.menu = None;
         // A reply that arrives while hidden must not resurrect the panel.

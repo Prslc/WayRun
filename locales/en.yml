@@ -57,6 +57,8 @@ footer.actions: Actions
 footer.run: Run
 footer.default: Default
 footer.clear_default: Clear default
+footer.saving_default: Saving default…
+footer.default_unconfirmed: Default not confirmed
 footer.back: Back
 footer.no_results: No results
 footer.searching: Searching…

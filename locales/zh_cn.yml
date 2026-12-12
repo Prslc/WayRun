@@ -56,6 +56,8 @@ footer.actions: 动作
 footer.run: 运行
 footer.default: 设为默认
 footer.clear_default: 清除默认
+footer.saving_default: 正在保存默认动作…
+footer.default_unconfirmed: 默认动作未确认
 footer.back: 返回
 footer.no_results: 无匹配结果
 footer.searching: 搜索中…

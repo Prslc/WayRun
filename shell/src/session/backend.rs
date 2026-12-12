@@ -22,7 +22,7 @@ pub enum BackendEvent {
     },
     /// A background image fetch wrote its file; the cached miss must be dropped.
     ImageReady(String),
-    CommandReply {
+    Reply {
         id: u64,
         error: Option<i64>,
     },
@@ -31,7 +31,7 @@ pub enum BackendEvent {
 }
 
 const EVENT_CAPACITY: usize = 8;
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(6);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub fn event_channel() -> (SyncSender<QueuedEvent>, Channel<QueuedEvent>) {
     channel::sync_channel(EVENT_CAPACITY)
@@ -112,13 +112,21 @@ pub struct BackendClient {
     pending_search: Option<Pending<(), String>>,
     next_search_id: u64,
     next_request_id: u64,
-    commands: VecDeque<PendingCommand>,
+    pending: VecDeque<PendingRequest>,
     dismiss_pending: bool,
 }
 
-struct PendingCommand {
+struct PendingRequest {
     id: u64,
+    method: &'static str,
     deadline: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequestPoll {
+    Idle,
+    Wait(Duration),
+    Expired(u64),
 }
 
 pub struct Requests(mpsc::Receiver<Queued<String>>);
@@ -130,7 +138,7 @@ pub fn prepare() -> (BackendClient, Requests) {
         pending_search: None,
         next_search_id: 1,
         next_request_id: 1,
-        commands: VecDeque::new(),
+        pending: VecDeque::new(),
         dismiss_pending: false,
     };
     // Queue the warmup first so a real query can supersede it as soon as the core starts.
@@ -180,7 +188,7 @@ impl BackendClient {
     }
 
     pub fn dismiss(&mut self) {
-        if self.commands.is_empty() {
+        if self.pending.is_empty() {
             self.notify("dismiss", ());
         } else {
             // Cancel the search without reaping a host about to run a command.
@@ -198,55 +206,77 @@ impl BackendClient {
     }
 
     pub fn command(&mut self, action: &Action, now: Instant) -> bool {
+        self.request("command", action, now).is_some()
+    }
+
+    pub fn set_default(
+        &mut self,
+        scope: &str,
+        action_id: Option<&str>,
+        now: Instant,
+    ) -> Option<u64> {
+        self.request("default", DefaultParams { scope, action_id }, now)
+    }
+
+    fn request(
+        &mut self,
+        method: &'static str,
+        params: impl serde::Serialize,
+        now: Instant,
+    ) -> Option<u64> {
         self.pending_search = None;
         let id = self.next_request_id;
-        let request = RpcNotification::new("command", action).with_id(id);
+        let request = RpcNotification::new(method, params).with_id(id);
         let line = match serde_json::to_string(&request) {
             Ok(line) => line,
             Err(error) => {
-                eprintln!("wayrun: cannot encode command {id}: {error}");
-                return false;
+                eprintln!("wayrun: cannot encode {method} {id}: {error}");
+                return None;
             }
         };
-        if !self.enqueue("command", Queued::Ordered(line)) {
-            return false;
+        if !self.enqueue(method, Queued::Ordered(line)) {
+            return None;
         }
         self.next_request_id = id.wrapping_add(1);
-        self.commands.push_back(PendingCommand {
+        self.pending.push_back(PendingRequest {
             id,
-            deadline: now + COMMAND_TIMEOUT,
+            method,
+            deadline: now + REQUEST_TIMEOUT,
         });
+        Some(id)
+    }
+
+    pub fn accept_reply(&mut self, id: u64, error: Option<i64>) -> bool {
+        let Some(index) = self.pending.iter().position(|request| request.id == id) else {
+            return false;
+        };
+        let request = self.pending.remove(index).unwrap();
+        if let Some(code) = error {
+            eprintln!(
+                "wayrun: {} {id} failed with RPC error {code}",
+                request.method
+            );
+        }
         true
     }
 
-    pub fn command_reply(&mut self, id: u64, error: Option<i64>) {
-        let Some(index) = self.commands.iter().position(|command| command.id == id) else {
-            return;
-        };
-        self.commands.remove(index);
-        if let Some(code) = error {
-            eprintln!("wayrun: command {id} failed with RPC error {code}");
-        }
-    }
-
-    /// Requests share a timeout duration, so replies can only remove deadlines
-    /// from the ordered queue. A missing reply leaves execution uncertain.
-    pub fn command_wait(&mut self, now: Instant) -> Option<Duration> {
-        while let Some(command) = self.commands.front() {
-            if command.deadline > now {
-                return Some(command.deadline - now);
+    /// All requests share a timeout duration, so the earliest deadline is first.
+    pub fn poll_requests(&mut self, now: Instant) -> RequestPoll {
+        if let Some(request) = self.pending.front() {
+            if request.deadline > now {
+                return RequestPoll::Wait(request.deadline - now);
             }
-            eprintln!("wayrun: command {} timed out, outcome unknown", command.id);
-            self.commands.pop_front();
+            let request = self.pending.pop_front().unwrap();
+            eprintln!(
+                "wayrun: {} {} timed out, outcome unknown",
+                request.method, request.id
+            );
+            return RequestPoll::Expired(request.id);
         }
         if mem::take(&mut self.dismiss_pending) {
             self.notify("dismiss", ());
         }
-        None
-    }
-
-    pub fn set_default(&mut self, scope: &str, action_id: Option<&str>) {
-        self.notify("default", DefaultParams { scope, action_id });
+        RequestPoll::Idle
     }
 }
 
@@ -377,7 +407,7 @@ fn parse_reply(line: &str) -> Option<BackendEvent> {
         (None, Some(error)) if error["message"].is_string() => Some(error["code"].as_i64()?),
         _ => return None,
     };
-    Some(BackendEvent::CommandReply { id, error })
+    Some(BackendEvent::Reply { id, error })
 }
 
 #[cfg(test)]
@@ -388,6 +418,42 @@ mod tests {
 
     fn message(request: Queued<String>) -> Value {
         serde_json::from_str(&request.into_inner()).unwrap()
+    }
+
+    #[test]
+    fn default_writes_share_command_ids_and_expire_without_replay() {
+        let (mut client, Requests(requests)) = prepare();
+        let now = Instant::now();
+        let action = Action::Copy {
+            text: "test".into(),
+        };
+        assert!(client.command(&action, now));
+        assert_eq!(client.set_default("files", Some("open"), now), Some(2));
+        assert_eq!(client.set_default("files", None, now), Some(3));
+        let lines: Vec<_> = requests.try_iter().map(message).collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[2],
+            json!({"jsonrpc":"2.0","id":2,"method":"default","params":{"scope":"files","action_id":"open"}})
+        );
+        assert_eq!(
+            lines[3]["params"],
+            json!({"scope":"files","action_id":null})
+        );
+        assert!(client.accept_reply(2, None));
+        assert!(client.accept_reply(1, None));
+        assert_eq!(
+            client.poll_requests(now + REQUEST_TIMEOUT),
+            RequestPoll::Expired(3)
+        );
+        assert!(!client.accept_reply(3, None));
+        assert_eq!(
+            client.poll_requests(now + REQUEST_TIMEOUT),
+            RequestPoll::Idle
+        );
+        assert_eq!(requests.try_iter().count(), 0);
+        drop(requests);
+        assert_eq!(client.set_default("files", None, now), None);
     }
 
     #[test]
@@ -415,17 +481,20 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":2,"result":null}"#,
             r#"{"jsonrpc":"2.0","id":99,"result":null}"#,
         ] {
-            let Some(BackendEvent::CommandReply { id, error }) = parse(line) else {
+            let Some(BackendEvent::Reply { id, error }) = parse(line) else {
                 panic!("expected a command reply");
             };
-            client.command_reply(id, error);
-            assert_eq!(client.command_wait(now), Some(COMMAND_TIMEOUT));
+            client.accept_reply(id, error);
+            assert_eq!(
+                client.poll_requests(now),
+                RequestPoll::Wait(REQUEST_TIMEOUT)
+            );
             assert_eq!(requests.try_iter().count(), 0);
         }
-        client.command_reply(1, None);
-        assert_eq!(client.command_wait(now), None);
+        client.accept_reply(1, None);
+        assert_eq!(client.poll_requests(now), RequestPoll::Idle);
         assert_eq!(message(requests.try_recv().unwrap())["method"], "dismiss");
-        assert_eq!(client.command_wait(now), None);
+        assert_eq!(client.poll_requests(now), RequestPoll::Idle);
         assert_eq!(requests.try_iter().count(), 0);
     }
 
@@ -440,11 +509,21 @@ mod tests {
         client.dismiss();
         client.opened();
         assert!(client.command(&action, now + Duration::from_secs(1)));
-        let deadline = now + COMMAND_TIMEOUT;
-        assert_eq!(client.command_wait(deadline), Some(Duration::from_secs(1)));
-        client.command_reply(1, None);
-        assert_eq!(client.command_wait(deadline), Some(Duration::from_secs(1)));
-        assert_eq!(client.command_wait(deadline + Duration::from_secs(1)), None);
+        let deadline = now + REQUEST_TIMEOUT;
+        assert_eq!(client.poll_requests(deadline), RequestPoll::Expired(1));
+        assert!(!client.accept_reply(1, None));
+        assert_eq!(
+            client.poll_requests(deadline),
+            RequestPoll::Wait(Duration::from_secs(1))
+        );
+        assert_eq!(
+            client.poll_requests(deadline + Duration::from_secs(1)),
+            RequestPoll::Expired(2)
+        );
+        assert_eq!(
+            client.poll_requests(deadline + Duration::from_secs(1)),
+            RequestPoll::Idle
+        );
         let methods: Vec<_> = requests
             .try_iter()
             .map(|r| message(r)["method"].clone())
@@ -463,7 +542,7 @@ mod tests {
             },
             now
         ));
-        assert_eq!(client.command_wait(now), None);
+        assert_eq!(client.poll_requests(now), RequestPoll::Idle);
     }
 
     #[test]
@@ -584,7 +663,11 @@ mod tests {
         client.search("after");
         client.dismiss();
         client.search("reopened");
-        client.set_default("example", None);
+        assert!(
+            client
+                .set_default("example", None, Instant::now())
+                .is_some()
+        );
         client.search("refresh");
         client.record(&action);
         client.search("recorded");
@@ -617,7 +700,11 @@ mod tests {
         let action = Action::Run {
             cmd: "example".into(),
         };
-        client.set_default("example", None);
+        assert!(
+            client
+                .set_default("example", None, Instant::now())
+                .is_some()
+        );
         client.search("example");
         client.record(&action);
         assert!(client.command(&action, Instant::now()));

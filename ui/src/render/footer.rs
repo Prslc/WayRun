@@ -207,7 +207,11 @@ pub(super) fn draw_footer(ctx: &mut DrawCtx) {
         footer.searching,
     );
 
-    let count = if panel {
+    let count = if footer.saving_default {
+        t!("footer.saving_default").to_string()
+    } else if footer.default_unconfirmed {
+        t!("footer.default_unconfirmed").to_string()
+    } else if panel {
         count_label(
             footer.action_count,
             "footer.count_action_one",

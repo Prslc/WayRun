@@ -62,6 +62,8 @@ pub struct FooterView<'a> {
     pub loading: bool,
     pub has_actions: bool,
     pub can_default: bool,
+    pub saving_default: bool,
+    pub default_unconfirmed: bool,
     pub is_default: bool,
     pub effective_label: Option<&'a str>,
     /// The open panel's row or group title; the footer draws it at the right.

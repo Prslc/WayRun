@@ -19,7 +19,7 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"search","params":{"text":"firefox"},"i
 | `dismiss` | — | `null`（启动器已关闭：丢弃仍在进行的搜索） |
 | `record` | `{"on_click": Action}` | `null`（增加该命令的使用次数；`copy` 命令不记录） |
 | `command` | 一个 [`Action`](#动作) 对象 | 成功返回 `null`，检测到执行失败时返回错误 `-32000` |
-| `default` | `{"scope","action_id"}` | `null`（记住插件的默认 Enter 动作；`action_id` 为 null 时清除） |
+| `default` | `{"scope","action_id"}` | 默认 Enter 动作保存成功返回 `null`，写入失败返回错误 `-32001`。省略 `action_id` 或传入 `null` 即可清除默认动作。 |
 | `list_plugins` | — | 插件元数据；见[结构](#插件元数据-list-plugins) |
 | `theme` | — | 主题颜色 |
 | `ping` | — | `"pong"` |

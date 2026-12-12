@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The action panel refreshes after a default action is saved. The footer
+  reports unconfirmed changes and the panel respects navigation while saving.
 - Very large directory listings respect the file index limit while being read,
   including listings directly under the home directory.
 - File and directory searches stop scanning superseded queries so rapid typing

@@ -13,6 +13,7 @@ const INVALID_REQUEST: (i64, &str) = (-32600, "Invalid Request");
 const METHOD_NOT_FOUND: (i64, &str) = (-32601, "Method not found");
 const INVALID_PARAMS: (i64, &str) = (-32602, "Invalid params");
 const COMMAND_FAILED: (i64, &str) = (-32000, "Command failed");
+const DEFAULT_FAILED: (i64, &str) = (-32001, "Cannot save default action");
 
 async fn respond(tx: &mpsc::Sender<String>, id: Value, result: Result<Value, (i64, &str)>) {
     let payload = match result {
@@ -193,16 +194,16 @@ pub async fn handle(
                 }
                 return;
             };
-            match action_id {
-                Some(action_id) => {
-                    let _ = crate::system::db::defaults::set(scope, action_id);
-                }
-                None => {
-                    let _ = crate::system::db::defaults::clear(scope);
-                }
-            }
+            let saved = match action_id {
+                Some(action_id) => crate::system::db::defaults::set(scope, action_id),
+                None => crate::system::db::defaults::clear(scope),
+            };
+            let result = saved.map(|()| Value::Null).map_err(|error| {
+                eprintln!("wayrun-core: cannot save default action: {error:#}");
+                DEFAULT_FAILED
+            });
             if has_id {
-                respond(tx, id, Ok(Value::Null)).await;
+                respond(tx, id, result).await;
             }
         }
         "list_plugins" => {

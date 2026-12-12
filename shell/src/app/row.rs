@@ -112,6 +112,9 @@ impl State {
 
     /// The selected row's launch fields.
     fn selected_row(&self) -> Option<Launch> {
+        if self.saving_default() {
+            return None;
+        }
         let row = self.rows.get(self.cursor.selected)?;
         let target = row.on_click.as_ref()?;
         let effective = super::menu::default_entry(&row.actions)

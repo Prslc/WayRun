@@ -13,7 +13,7 @@ impl Shell {
         self.send_query(app::QueryChange::Edit);
     }
 
-    fn send_query(&mut self, change: app::QueryChange<'_>) {
+    fn send_query(&mut self, change: app::QueryChange) {
         let now = Instant::now();
         let Some(search_id) = self.backend.search(&self.app.query) else {
             self.app.clear_search(now);
@@ -80,14 +80,21 @@ impl Shell {
     /// Alt+Enter in the panel: remember the highlighted action as its plugin's default;
     /// clear it if it already is, or is the row's command; a plugin-less one is ignored.
     pub(super) fn toggle_default(&mut self) {
-        let Some(action) = self.app.selected_action() else {
-            return;
-        };
         let Some((plugin, action_id)) = self.app.selected_default() else {
             return;
         };
-        self.backend.set_default(plugin, action_id);
-        self.send_query(app::QueryChange::RefreshPanel(&action));
+        let request = self.backend.set_default(plugin, action_id, Instant::now());
+        self.app.default_sent(request);
+        self.redraw();
+    }
+
+    pub(super) fn finish_default(&mut self, id: u64, saved: bool) {
+        match self.app.finish_default(id, saved) {
+            app::DefaultUpdate::Ignored => return,
+            app::DefaultUpdate::Refresh => self.send_query(app::QueryChange::RefreshPanel),
+            app::DefaultUpdate::Unconfirmed => {}
+        }
+        self.redraw();
     }
 
     /// Ctrl+C/X: hand the selected text to the core's `copy` command, which

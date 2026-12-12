@@ -23,7 +23,7 @@ error.
 | `dismiss` | — | `null` (the launcher closed: drops any search still in flight) |
 | `record` | `{"on_click": Action}` | `null` (bumps that command's usage count; a `copy` command is not recorded) |
 | `command` | an [`Action`](#actions) object | `null` on success, error `-32000` on a reported execution failure |
-| `default` | `{"scope","action_id"}` | `null` (remembers the default Enter action for a plugin; a null `action_id` clears it) |
+| `default` | `{"scope","action_id"}` | `null` after saving the default Enter action, error `-32001` on storage failure. A null or omitted `action_id` clears the default. |
 | `list_plugins` | — | plugin metadata; see [schema](#plugin-metadata-list-plugins) |
 | `theme` | — | theme colors |
 | `ping` | — | `"pong"` |

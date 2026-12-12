@@ -1,7 +1,7 @@
 use wayrun_core::wire::{ActionItem, ResultItem};
 
 use super::cursor::Cursor;
-use super::{Launch, ResultId, State};
+use super::{DefaultUpdate, DefaultWrite, Launch, ResultId, State};
 
 /// The action panel (Wox-style) opened with Shift+Enter over the selected row,
 /// `levels` stacking each open group over the one that opened it.
@@ -189,12 +189,12 @@ impl State {
 
     /// Remember the panel's row and highlighted entry, so the re-emit the action
     /// is about to trigger brings the panel back instead of dropping it.
-    pub(super) fn keep_panel(&mut self, action: &ActionItem) {
+    pub(super) fn keep_panel(&mut self) {
         self.panel_resume = self.menu.as_ref().and_then(|menu| {
             let row = self.rows.get(menu.parent)?;
             let id = ResultId::for_panel(row)?;
             id.unique_panel_index(&self.rows)?;
-            Some((id, PanelKey::of(row, action)?))
+            Some((id, PanelKey::of(row, menu.selected_action()?)?))
         });
     }
 
@@ -248,14 +248,17 @@ impl State {
         self.menu_contain();
     }
 
-    /// The action Enter would run in the open panel.
-    pub fn selected_action(&self) -> Option<ActionItem> {
+    #[cfg(test)]
+    fn selected_action(&self) -> Option<ActionItem> {
         self.menu.as_ref().and_then(Menu::selected_action).cloned()
     }
 
     /// What `Alt+Enter` would remember for the panel's selection, or `None` if it
     /// cannot be a default: a scope and action id; a `None` id clears the scope.
     pub fn selected_default(&self) -> Option<(&str, Option<&str>)> {
+        if self.saving_default() || self.search.is_some() {
+            return None;
+        }
         let menu = self.menu.as_ref()?;
         let action = menu.selected_action()?;
         // A group opens a level instead of running, so it cannot be a default.
@@ -276,6 +279,31 @@ impl State {
         plugin
             .zip(action.id.as_deref())
             .map(|(scope, id)| (scope, Some(id)))
+    }
+
+    pub(super) fn saving_default(&self) -> bool {
+        matches!(self.default_write, DefaultWrite::Pending(_))
+    }
+
+    pub fn default_sent(&mut self, request: Option<u64>) {
+        self.default_write = match request {
+            Some(id) => DefaultWrite::Pending(id),
+            None => DefaultWrite::Unconfirmed,
+        };
+    }
+
+    /// Only the current query may refresh in response to a saved default.
+    pub fn finish_default(&mut self, id: u64, saved: bool) -> DefaultUpdate {
+        if !matches!(self.default_write, DefaultWrite::Pending(pending) if pending == id) {
+            return DefaultUpdate::Ignored;
+        }
+        if saved {
+            self.default_write = DefaultWrite::Idle;
+            DefaultUpdate::Refresh
+        } else {
+            self.default_write = DefaultWrite::Unconfirmed;
+            DefaultUpdate::Unconfirmed
+        }
     }
 
     /// The panel's title: the row's title at the root, a group's title inside.
@@ -676,6 +704,96 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_preserves_the_mark_and_allows_retry() {
+        let now = Instant::now();
+        for marked in [false, true] {
+            let mut state = state();
+            state.query = "file".into();
+            let entry = plugin_action("Details", run("details"), "details", marked);
+            state.apply_results(vec![file_row("file:///a", vec![entry])], now);
+            assert!(state.open_actions());
+            let expected = ("file-search", (!marked).then_some("details"));
+            assert_eq!(state.selected_default(), Some(expected));
+            state.default_sent(Some(7));
+            assert!(state.frame(now).footer.saving_default);
+            assert_eq!(state.selected_default(), None);
+            assert_eq!(state.finish_default(6, true), DefaultUpdate::Ignored);
+            assert_eq!(state.finish_default(7, false), DefaultUpdate::Unconfirmed);
+            assert!(state.frame(now).footer.default_unconfirmed);
+            assert_eq!(state.selected_default(), Some(expected));
+            assert_eq!(state.selected_action().unwrap().default, marked);
+            assert_eq!(state.search_started(), None);
+            state.default_sent(None);
+            assert!(state.frame(now).footer.default_unconfirmed);
+            assert_eq!(state.finish_default(7, true), DefaultUpdate::Ignored);
+        }
+    }
+
+    #[test]
+    fn a_confirmed_write_refreshes_once_and_respects_navigation_and_close() {
+        let now = Instant::now();
+        let rows = |marked| {
+            vec![file_row(
+                "file:///a",
+                vec![
+                    plugin_action("Details", run("details"), "details", marked),
+                    plugin_action("Other", run("other"), "other", false),
+                ],
+            )]
+        };
+        for closed in [false, true] {
+            let mut state = state();
+            state.query = "file".into();
+            state.apply_results(rows(false), now);
+            assert!(state.open_actions());
+            state.default_sent(Some(7));
+            state.menu_select(1);
+            if closed {
+                assert!(state.close_actions());
+                assert!(state.submit_row().is_none());
+                assert!(state.click_row(0).is_none());
+            }
+            assert_eq!(state.finish_default(7, true), DefaultUpdate::Refresh);
+            assert_eq!(state.finish_default(7, true), DefaultUpdate::Ignored);
+            state.query_sent(QueryChange::RefreshPanel, 8, now);
+            assert_eq!(state.selected_default(), None);
+            let payload = SearchResults {
+                search_id: 8,
+                items: rows(true),
+            };
+            assert_eq!(
+                state.receive_results(payload, true, now),
+                ResultUpdate::Applied
+            );
+            assert!(state.rows[0].actions[0].default);
+            if closed {
+                assert!(state.menu.is_none());
+            } else {
+                assert_eq!(state.selected_action().unwrap().title, "Other");
+            }
+        }
+    }
+
+    #[test]
+    fn old_write_replies_cannot_refresh_an_edited_or_reopened_query() {
+        let now = Instant::now();
+        let mut state = state();
+        state.query = "same".into();
+        state.default_sent(Some(7));
+        state.query_sent(QueryChange::Edit, 17, now);
+        assert_eq!(state.finish_default(7, true), DefaultUpdate::Ignored);
+        assert_eq!(state.search_started(), Some(now));
+        state.apply_results(Vec::new(), now);
+        state.default_sent(Some(8));
+        state.hidden();
+        state.shown(now);
+        state.query = "same".into();
+        state.default_sent(Some(9));
+        assert_eq!(state.finish_default(8, false), DefaultUpdate::Ignored);
+        assert_eq!(state.finish_default(9, true), DefaultUpdate::Refresh);
+    }
+
+    #[test]
     fn a_default_gesture_keeps_the_panel_on_the_entry_it_marked() {
         let now = Instant::now();
         let mut state = state();
@@ -709,8 +827,7 @@ mod tests {
 
         // Alt+Enter on "Open in terminal": the reply carries the dot and the
         // panel must land back on that entry, not on the top of the list.
-        let chosen = state.selected_action().unwrap();
-        state.keep_panel(&chosen);
+        state.keep_panel();
         state.apply_results(
             vec![file_row(uri, vec![reveal(false), terminal(true)])],
             now,
@@ -733,7 +850,7 @@ mod tests {
         let mut chosen = plugin_action("Details", run("details"), "details", false);
         state.apply_results(vec![file_row(uri, vec![chosen.clone()])], now);
         assert!(state.open_actions());
-        state.keep_panel(&chosen);
+        state.keep_panel();
 
         let mut other = plugin_action("Other", run("other"), "details", false);
         other.plugin = Some("other-plugin".into());
@@ -754,7 +871,7 @@ mod tests {
             let mut state = state();
             state.apply_results(vec![file_row(uri, vec![chosen.clone()])], now);
             assert!(state.open_actions());
-            state.keep_panel(&chosen);
+            state.keep_panel();
             let mut other = plugin_action("Other", run("other"), id, false);
             other.plugin = Some("other-plugin".into());
             state.apply_results(vec![file_row(uri, vec![other])], now);
@@ -769,7 +886,7 @@ mod tests {
         let mut row = with_actions(item("File", None, Some(run("open")), None), &["open"]);
         state.apply_results(vec![row.clone()], now);
         assert!(state.open_actions());
-        state.keep_panel(&row.actions[0]);
+        state.keep_panel();
         let mut other = row.actions[0].clone();
         other.action = Some(run("other"));
         row.actions.insert(0, other);
@@ -792,8 +909,7 @@ mod tests {
             state.apply_results(old.clone(), now);
             state.cursor.selected = old.len() - 1;
             assert!(state.open_actions());
-            let chosen = state.selected_action().unwrap();
-            state.keep_panel(&chosen);
+            state.keep_panel();
             state.apply_results(new.clone(), now);
             assert!(
                 state.menu.is_none(),
@@ -820,8 +936,7 @@ mod tests {
         state.apply_results(vec![file_row(uri, vec![reveal()])], now);
         assert!(state.open_actions());
 
-        let chosen = state.selected_action().unwrap();
-        state.keep_panel(&chosen);
+        state.keep_panel();
         state.apply_results(vec![item("b", None, Some(run("b")), None)], now);
         assert!(state.menu.is_none(), "the panel's row is gone");
     }
@@ -879,16 +994,14 @@ mod tests {
 
         // the row is still there and the payload changed: only the dropped resume keeps
         // the panel closed; a dismissal or an edit must not let a slow reply resurrect it
-        let chosen = state.selected_action().unwrap();
-        state.keep_panel(&chosen);
+        state.keep_panel();
         state.hidden();
         state.apply_results(vec![file_row(uri, vec![reveal(true)])], now);
         assert!(state.menu.is_none());
 
         state.apply_results(vec![row], now);
         assert!(state.open_actions());
-        let chosen = state.selected_action().unwrap();
-        state.keep_panel(&chosen);
+        state.keep_panel();
         state.query = "edited".into();
         assert_eq!(
             state.query_sent(QueryChange::Edit, 1, now),
@@ -1124,8 +1237,7 @@ mod tests {
 
         // Alt+Enter on the handler: the reply carries the dot inside the group,
         // and the panel must come back into that group, not to its root.
-        let chosen = state.selected_action().unwrap();
-        state.keep_panel(&chosen);
+        state.keep_panel();
         state.apply_results(vec![file_row(uri, vec![group(true)])], now);
 
         let row = state.rows.first().unwrap();
@@ -1173,10 +1285,9 @@ mod tests {
             assert!(state.open_actions());
             assert!(matches!(state.menu_enter(), MenuEnter::Opened));
             state.menu_select(1);
-            let chosen = state.selected_action().unwrap();
             state.query = "file".into();
             assert_eq!(
-                state.query_sent(QueryChange::RefreshPanel(&chosen), 17, now),
+                state.query_sent(QueryChange::RefreshPanel, 17, now),
                 QueryUpdate::Started
             );
 

@@ -36,7 +36,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use crate::app::{self, State as Launcher};
-use crate::session::backend::{BackendClient, BackendEvent};
+use crate::session::backend::{BackendClient, BackendEvent, RequestPoll};
 use crate::session::ipc;
 use crate::wayland::ime::{Pending, TextInputState};
 use wayrun_core::wire::{IconShape, ResultItem, SearchResults};
@@ -334,8 +334,10 @@ impl Shell {
                 self.icons.forget(&path);
                 self.redraw();
             }
-            BackendEvent::CommandReply { id, error } => {
-                self.backend.command_reply(id, error);
+            BackendEvent::Reply { id, error } => {
+                if self.backend.accept_reply(id, error) {
+                    self.finish_default(id, error.is_none());
+                }
                 return;
             }
             BackendEvent::Disconnected => {
@@ -499,13 +501,16 @@ impl Shell {
         TimeoutAction::ToDuration(Duration::from_millis(app::CARET_BLINK_MS))
     }
 
-    /// A dismissed one-shot shell still pumps replies until its last command settles.
+    /// A dismissed one-shot shell still pumps replies until its last request settles.
     pub fn dispatch_wait(&mut self) -> ControlFlow<(), Option<Duration>> {
-        let wait = self.backend.command_wait(Instant::now());
-        if self.exit && wait.is_none() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(wait)
+        let now = Instant::now();
+        loop {
+            match self.backend.poll_requests(now) {
+                RequestPoll::Expired(id) => self.finish_default(id, false),
+                RequestPoll::Wait(wait) => return ControlFlow::Continue(Some(wait)),
+                RequestPoll::Idle if self.exit => return ControlFlow::Break(()),
+                RequestPoll::Idle => return ControlFlow::Continue(None),
+            }
         }
     }
 }
