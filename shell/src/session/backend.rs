@@ -1,14 +1,15 @@
 use std::env;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender as StdSender, channel};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::io::{self, BufRead, BufReader, Write};
+use std::mem;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 
-use calloop::channel::Sender;
-use serde_json::{Value, json};
-use wayrun_core::wire::{Action, ResultItem, SearchResults, ThemeConfig};
+use calloop::channel::{self, Channel, SyncSender};
+use wayrun_core::wire::{
+    Action, DefaultParams, RecordParams, ResultItem, RpcNotification, SearchQuery, SearchResults,
+    ThemeConfig,
+};
 
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
@@ -19,61 +20,167 @@ pub enum BackendEvent {
     },
     /// A background image fetch wrote its file; the cached miss must be dropped.
     ImageReady(String),
-    /// The core's stdout closed: nothing can be searched or launched anymore.
-    CoreExited,
+    /// Either pipe closing leaves the shell unable to complete a request.
+    Disconnected,
 }
 
-/// Lines bound for the core's stdin, drained by one writer thread.
-static OUTBOX: LazyLock<Mutex<Option<StdSender<String>>>> = LazyLock::new(|| Mutex::new(None));
+const EVENT_CAPACITY: usize = 8;
 
-/// Send one protocol line to the core (newline added); a no-op before the core
-/// exists. Callers use the typed methods below; nothing raw slips past the framing.
-fn send(line: &str) {
-    let guard = OUTBOX.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(tx) = guard.as_ref() {
-        let _ = tx.send(line.to_string());
+pub fn event_channel() -> (SyncSender<QueuedEvent>, Channel<QueuedEvent>) {
+    channel::sync_channel(EVENT_CAPACITY)
+}
+
+#[derive(Debug)]
+pub struct QueuedEvent(Queued<BackendEvent>);
+
+impl QueuedEvent {
+    fn enqueue(
+        partial: &mut Option<Pending<u64, BackendEvent>>,
+        event: BackendEvent,
+    ) -> Option<Self> {
+        match &event {
+            BackendEvent::Results {
+                payload,
+                final_payload: false,
+            } => Queued::latest(partial, payload.search_id, event).map(Self),
+            _ => {
+                *partial = None;
+                Some(Self::ordered(event))
+            }
+        }
+    }
+
+    fn ordered(event: BackendEvent) -> Self {
+        Self(Queued::Ordered(event))
+    }
+
+    pub fn into_event(self) -> BackendEvent {
+        self.0.into_inner()
     }
 }
 
-/// Send a JSON-RPC notification.
-fn notify(method: &str, params: Value) {
-    send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string());
+#[derive(Debug)]
+enum Queued<T> {
+    Ordered(T),
+    Latest(Arc<Mutex<Option<T>>>),
 }
 
-/// One query change: a streaming search notification.
-pub fn search(text: &str) -> u64 {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let search_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    notify("search", json!({ "text": text, "search_id": search_id }));
-    search_id
+struct Pending<K, T> {
+    key: K,
+    slot: Weak<Mutex<Option<T>>>,
 }
 
-/// The launcher was dismissed: the core drops any search still in flight.
-pub fn dismiss() {
-    notify("dismiss", Value::Null);
+impl<T> Queued<T> {
+    fn latest<K: Eq>(tail: &mut Option<Pending<K, T>>, key: K, mut value: T) -> Option<Self> {
+        if let Some(pending) = tail
+            && pending.key == key
+            && let Some(slot) = pending.slot.upgrade()
+            && let Some(queued) = slot.lock().unwrap().as_mut()
+        {
+            // Drop the superseded rows after releasing the lock.
+            mem::swap(queued, &mut value);
+            return None;
+        }
+
+        // Only the queue owns the value, so dropping the receiver ends replacement.
+        let slot = Arc::new(Mutex::new(Some(value)));
+        *tail = Some(Pending {
+            key,
+            slot: Arc::downgrade(&slot),
+        });
+        Some(Self::Latest(slot))
+    }
+
+    fn into_inner(self) -> T {
+        match self {
+            Self::Ordered(value) => value,
+            Self::Latest(slot) => slot.lock().unwrap().take().expect("queued value"),
+        }
+    }
 }
 
-/// Record the click the user made.
-pub fn record(command: &Action) {
-    notify("record", json!({ "on_click": command }));
+/// A resident shell keeps the same search sequence across shows.
+pub struct BackendClient {
+    outbox: mpsc::Sender<Queued<String>>,
+    pending_search: Option<Pending<(), String>>,
+    next_search_id: u64,
 }
 
-/// Run one row or panel command.
-pub fn command(action: &Action) {
-    notify(
-        "command",
-        serde_json::to_value(action).unwrap_or(Value::Null),
-    );
+pub struct Requests(mpsc::Receiver<Queued<String>>);
+
+pub fn prepare() -> (BackendClient, Requests) {
+    let (outbox, requests) = mpsc::channel();
+    let mut client = BackendClient {
+        outbox,
+        pending_search: None,
+        next_search_id: 1,
+    };
+    // Queue the warmup first so a real query can supersede it as soon as the core starts.
+    client.search("a");
+    (client, Requests(requests))
 }
 
-/// Remember (or, with `None`, clear) the default Enter action for a plugin scope.
-pub fn default(scope: &str, action_id: Option<&str>) {
-    notify("default", json!({ "scope": scope, "action_id": action_id }));
+fn encode(method: &'static str, params: impl serde::Serialize) -> Option<String> {
+    match serde_json::to_string(&RpcNotification::new(method, params)) {
+        Ok(line) => Some(line),
+        Err(error) => {
+            eprintln!("wayrun: cannot encode {method} notification: {error}");
+            None
+        }
+    }
+}
+
+impl BackendClient {
+    fn enqueue(&self, method: &str, request: Queued<String>) -> bool {
+        if self.outbox.send(request).is_err() {
+            eprintln!("wayrun: cannot queue {method}: the core writer stopped");
+            return false;
+        }
+        true
+    }
+
+    fn notify(&mut self, method: &'static str, params: impl serde::Serialize) -> bool {
+        self.pending_search = None;
+        encode(method, params).is_some_and(|line| self.enqueue(method, Queued::Ordered(line)))
+    }
+
+    pub fn search(&mut self, text: &str) -> Option<u64> {
+        let search_id = self.next_search_id;
+        self.next_search_id = search_id.wrapping_add(1);
+        let query = SearchQuery {
+            text,
+            search_id: Some(search_id),
+        };
+        if text.is_empty() {
+            return self.notify("search", query).then_some(search_id);
+        }
+        let line = encode("search", query)?;
+        let request = Queued::latest(&mut self.pending_search, (), line);
+        request
+            .is_none_or(|request| self.enqueue("search", request))
+            .then_some(search_id)
+    }
+
+    pub fn dismiss(&mut self) {
+        self.notify("dismiss", ());
+    }
+
+    pub fn record(&mut self, command: &Action) {
+        self.notify("record", RecordParams { on_click: command });
+    }
+
+    pub fn command(&mut self, action: &Action) {
+        self.notify("command", action);
+    }
+
+    pub fn set_default(&mut self, scope: &str, action_id: Option<&str>) {
+        self.notify("default", DefaultParams { scope, action_id });
+    }
 }
 
 /// Spawn the core and wire the reader/writer threads: one writer owns stdin (no
 /// interleaved lines), the reader reaps the child when stdout closes.
-pub fn start(tx: Sender<BackendEvent>) {
+pub fn start(tx: SyncSender<QueuedEvent>, requests: Requests) {
     // Re-exec this same binary in core mode; stderr is inherited so the core's
     // warnings land in the unit's journal.
     let spawned = env::current_exe().and_then(|exe| {
@@ -96,7 +203,8 @@ pub fn start(tx: Sender<BackendEvent>) {
         Ok(child) => child,
         Err(error) => {
             eprintln!("wayrun: cannot start the core: {error}");
-            let _ = tx.send(BackendEvent::CoreExited);
+            // Startup runs on the event loop thread, before any other event can queue.
+            let _ = tx.try_send(QueuedEvent::ordered(BackendEvent::Disconnected));
             return;
         }
     };
@@ -105,38 +213,47 @@ pub fn start(tx: Sender<BackendEvent>) {
     let stdout = child.stdout.take();
 
     if let Some(stdin) = stdin {
-        let (sender, receiver) = channel::<String>();
-        *OUTBOX.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
-        thread::spawn(move || drain(stdin, receiver));
+        let tx = tx.clone();
+        thread::spawn(move || write_requests(stdin, requests, tx));
     }
 
     if let Some(stdout) = stdout {
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Some(event) = parse(&line)
-                    && tx.send(event).is_err()
-                {
-                    break;
-                }
-            }
-            let _ = tx.send(BackendEvent::CoreExited);
+            read_events(BufReader::new(stdout), tx);
             let _ = child.wait();
         });
     }
-
-    // Warm the core's caches here, not on the first keystroke: the daemon boots
-    // long before the launcher is shown; a real search supersedes this one.
-    search("a");
 }
 
-fn drain(mut stdin: ChildStdin, receiver: mpsc::Receiver<String>) {
-    while let Ok(line) = receiver.recv() {
-        if stdin.write_all(line.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
-            break;
+fn read_events(stdout: impl BufRead, tx: SyncSender<QueuedEvent>) {
+    let mut partial = None;
+    for line in stdout.lines() {
+        let Ok(line) = line else { break };
+        if let Some(event) = parse(&line)
+            && let Some(queued) = QueuedEvent::enqueue(&mut partial, event)
+            && tx.send(queued).is_err()
+        {
+            return;
         }
-        let _ = stdin.flush();
     }
+    let _ = tx.send(QueuedEvent::ordered(BackendEvent::Disconnected));
+}
+
+fn write_requests(stdin: impl Write, requests: Requests, tx: SyncSender<QueuedEvent>) {
+    if let Err(error) = drain(stdin, requests) {
+        eprintln!("wayrun: cannot write to the core: {error}");
+        let _ = tx.send(QueuedEvent::ordered(BackendEvent::Disconnected));
+    }
+}
+
+fn drain(mut stdin: impl Write, Requests(receiver): Requests) -> io::Result<()> {
+    for request in receiver {
+        let line = request.into_inner();
+        stdin.write_all(line.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+    }
+    Ok(())
 }
 
 /// A core → shell notification. Deserialized straight into its payload, so the
@@ -178,6 +295,287 @@ fn parse(line: &str) -> Option<BackendEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+    use std::os::unix::net::UnixStream;
+
+    fn message(request: Queued<String>) -> Value {
+        serde_json::from_str(&request.into_inner()).unwrap()
+    }
+
+    #[test]
+    fn a_closed_outbox_cannot_start_a_search_or_accept_cancellation() {
+        let (mut client, requests) = prepare();
+        drop(requests);
+        assert_eq!(client.search("query"), None);
+        assert_eq!(client.search(""), None);
+    }
+
+    #[test]
+    fn a_broken_request_pipe_signals_disconnect_without_waiting_for_stdout() {
+        let (stdin, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let (client, requests) = prepare();
+        drop(client);
+        let (tx, events) = event_channel();
+        write_requests(stdin, requests, tx);
+        assert!(matches!(
+            events.try_recv().unwrap().into_event(),
+            BackendEvent::Disconnected
+        ));
+    }
+
+    #[test]
+    fn a_flush_failure_stops_the_writer_before_the_next_request() {
+        struct FailedFlush(Vec<u8>);
+
+        impl Write for FailedFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let (mut client, requests) = prepare();
+        client.dismiss();
+        drop(client);
+        let mut writer = FailedFlush(Vec::new());
+        let (tx, events) = event_channel();
+        write_requests(&mut writer, requests, tx);
+        assert_eq!(writer.0.as_slice().lines().count(), 1);
+        assert!(matches!(
+            events.try_recv().unwrap().into_event(),
+            BackendEvent::Disconnected
+        ));
+    }
+
+    #[test]
+    fn queued_edits_replace_the_unsent_warmup_and_each_other() {
+        let (mut client, Requests(requests)) = prepare();
+        for id in 2..=1001 {
+            assert_eq!(client.search(&id.to_string()), Some(id));
+        }
+        let latest = message(requests.try_recv().unwrap());
+        assert_eq!(requests.try_iter().count(), 0);
+        assert_eq!(latest["params"], json!({"text": "1001", "search_id": 1001}));
+    }
+
+    #[test]
+    fn edits_during_a_write_queue_one_more_search() {
+        let (mut client, Requests(requests)) = prepare();
+        client.search("first");
+        let first = message(requests.try_recv().unwrap());
+        client.search("next");
+        client.search("last");
+        let last = message(requests.try_recv().unwrap());
+        assert_eq!(requests.try_iter().count(), 0);
+
+        assert_eq!(first["params"], json!({"text": "first", "search_id": 2}));
+        assert_eq!(last["params"], json!({"text": "last", "search_id": 4}));
+    }
+
+    #[test]
+    fn search_ids_are_local_to_the_session_and_survive_dismissal() {
+        let (mut first, Requests(requests)) = prepare();
+        let (mut second, Requests(other)) = prepare();
+        let warmup = message(requests.try_recv().unwrap());
+        assert_eq!(warmup["params"], json!({"text": "a", "search_id": 1}));
+        assert_eq!(first.search("x"), Some(2));
+        first.dismiss();
+        assert_eq!(first.search("x"), Some(3));
+        assert_eq!(second.search("y"), Some(2));
+
+        let messages: Vec<_> = requests.try_iter().map(message).collect();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["params"], json!({"text": "x", "search_id": 2}));
+        assert_eq!(messages[1]["method"], "dismiss");
+        assert_eq!(messages[2]["params"], json!({"text": "x", "search_id": 3}));
+        assert_eq!(other.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn searches_never_merge_across_cancellation_or_ordered_requests() {
+        let (mut client, Requests(requests)) = prepare();
+        let action = Action::Run {
+            cmd: "example".into(),
+        };
+        client.search("before");
+        client.search("");
+        client.search("after");
+        client.dismiss();
+        client.search("reopened");
+        client.set_default("example", None);
+        client.search("refresh");
+        client.record(&action);
+        client.search("recorded");
+        client.command(&action);
+        client.search("final");
+
+        let sequence: Vec<_> = requests
+            .try_iter()
+            .map(message)
+            .map(|msg| {
+                if msg["method"] == "search" {
+                    msg["params"]["text"].clone()
+                } else {
+                    msg["method"].clone()
+                }
+            })
+            .collect();
+        assert_eq!(
+            sequence,
+            [
+                "before", "", "after", "dismiss", "reopened", "default", "refresh", "record",
+                "recorded", "command", "final"
+            ]
+        );
+    }
+
+    #[test]
+    fn closing_the_client_leaves_queued_requests_in_order() {
+        let (mut client, requests) = prepare();
+        let action = Action::Run {
+            cmd: "example".into(),
+        };
+        client.set_default("example", None);
+        client.search("example");
+        client.record(&action);
+        client.command(&action);
+        drop(client);
+
+        let mut output = Vec::new();
+        drain(&mut output, requests).unwrap();
+        let lines = String::from_utf8(output).unwrap();
+        assert!(lines.ends_with('\n'));
+        let messages: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let methods: Vec<_> = messages
+            .iter()
+            .map(|msg| msg["method"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            methods,
+            ["search", "default", "search", "record", "command"]
+        );
+        assert_eq!(messages[3]["params"]["on_click"], messages[4]["params"]);
+    }
+
+    #[test]
+    fn only_the_latest_queued_partial_precedes_the_final_result() {
+        let (tx, events) = event_channel();
+        let input =
+            br#"{"method":"results_partial","params":{"search_id":7,"items":[{"title":"old"}]}}
+{"method":"results_partial","params":{"search_id":7,"items":[{"title":"latest"}]}}
+{"method":"results","params":{"search_id":7,"items":[{"title":"final"}]}}"#;
+        read_events(input.as_slice(), tx);
+        for (title, done) in [("latest", false), ("final", true)] {
+            let BackendEvent::Results {
+                payload,
+                final_payload,
+            } = events.try_recv().unwrap().into_event()
+            else {
+                panic!("expected search results");
+            };
+            assert_eq!(payload.search_id, 7);
+            assert_eq!(payload.items[0].title, title);
+            assert_eq!(final_payload, done);
+        }
+        assert!(matches!(
+            events.try_recv().unwrap().into_event(),
+            BackendEvent::Disconnected
+        ));
+    }
+
+    #[test]
+    fn partials_stay_on_their_side_of_query_changes_and_notifications() {
+        let (tx, events) = event_channel();
+        let input = br#"{"method":"results_partial","params":{"search_id":7,"items":[]}}
+{"method":"results_partial","params":{"search_id":8,"items":[]}}
+{"method":"image_ready","params":{"path":"/tmp/a.png"}}
+{"method":"results_partial","params":{"search_id":8,"items":[]}}
+{"method":"results","params":{"search_id":8,"items":[]}}
+{"method":"results_partial","params":{"search_id":8,"items":[]}}"#;
+        read_events(input.as_slice(), tx);
+        let next = || events.try_recv().unwrap().into_event();
+        let check_results = |id, done| {
+            let BackendEvent::Results {
+                payload,
+                final_payload,
+            } = next()
+            else {
+                panic!("expected search results");
+            };
+            assert_eq!((payload.search_id, final_payload), (id, done));
+        };
+        check_results(7, false);
+        check_results(8, false);
+        assert!(matches!(next(), BackendEvent::ImageReady(_)));
+        check_results(8, false);
+        check_results(8, true);
+        check_results(8, false);
+        assert!(matches!(next(), BackendEvent::Disconnected));
+    }
+
+    #[test]
+    fn a_full_event_queue_delivers_the_final_result_before_exit() {
+        let (tx, events) = event_channel();
+        let mut pending = None;
+        let mut partial = |search_id| {
+            let event = BackendEvent::Results {
+                payload: SearchResults {
+                    search_id,
+                    items: Vec::new(),
+                },
+                final_payload: false,
+            };
+            QueuedEvent::enqueue(&mut pending, event).unwrap()
+        };
+        for id in 0..EVENT_CAPACITY {
+            tx.try_send(partial(id as u64)).unwrap();
+        }
+        assert!(matches!(
+            tx.try_send(partial(EVENT_CAPACITY as u64)),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+
+        let reader = thread::spawn(move || {
+            let results = br#"{"method":"results","params":{"search_id":7,"items":[]}}"#;
+            read_events(results.as_slice(), tx);
+        });
+        for _ in 0..EVENT_CAPACITY {
+            assert!(matches!(
+                events.recv().unwrap().into_event(),
+                BackendEvent::Results {
+                    final_payload: false,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            events.recv().unwrap().into_event(),
+            BackendEvent::Results { payload, final_payload: true } if payload.search_id == 7
+        ));
+        assert!(matches!(
+            events.recv().unwrap().into_event(),
+            BackendEvent::Disconnected
+        ));
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn the_reader_stops_consuming_stdout_when_the_event_loop_closes() {
+        let (tx, events) = event_channel();
+        drop(events);
+        let line = r#"{"method":"image_ready","params":{"path":"/tmp/a.png"}}"#;
+        let input = format!("{line}\n{line}\n");
+        let mut stdout = input.as_bytes();
+        read_events(&mut stdout, tx);
+        assert_eq!(stdout, format!("{line}\n").as_bytes());
+    }
 
     #[test]
     fn parses_the_notifications_the_core_sends() {

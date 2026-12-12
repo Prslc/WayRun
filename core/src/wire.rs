@@ -161,11 +161,51 @@ pub struct ResultItem {
     pub actions: Vec<ActionItem>,
 }
 
+/// Notifications in either direction omit the JSON-RPC request id.
+#[derive(Serialize)]
+pub struct RpcNotification<T> {
+    jsonrpc: &'static str,
+    method: &'static str,
+    params: T,
+}
+
+impl<T> RpcNotification<T> {
+    pub fn new(method: &'static str, params: T) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            method,
+            params,
+        }
+    }
+}
+
+/// Search params. The shell borrows the text; the core owns it while dispatching.
+/// The optional stream identifier is independent of the JSON-RPC request id.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SearchQuery<T = String> {
+    pub text: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_id: Option<u64>,
+}
+
 /// Result notification params for a search that supplied its own `search_id`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SearchResults<T> {
     pub search_id: u64,
     pub items: T,
+}
+
+/// Usage belongs to the row's own command, not necessarily the action executed.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct RecordParams<T = Action> {
+    pub on_click: T,
+}
+
+/// A null or omitted action id clears the scope's default Enter action.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct DefaultParams<'a> {
+    pub scope: &'a str,
+    pub action_id: Option<&'a str>,
 }
 
 /// The `theme` notification's params. Every role is optional, so a partial
@@ -242,6 +282,47 @@ mod tests {
             value,
             json!({ "type": "plugin", "plugin": "note", "action": "new" })
         );
+    }
+
+    #[test]
+    fn notifications_keep_params_on_one_line_without_a_request_id() {
+        let query = SearchQuery {
+            text: "first\nsecond",
+            search_id: Some(17),
+        };
+        let line = serde_json::to_string(&RpcNotification::new("search", query)).unwrap();
+        assert!(!line.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "search",
+                "params": {"text": "first\nsecond", "search_id": 17},
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(RpcNotification::new("dismiss", ())).unwrap(),
+            json!({"jsonrpc": "2.0", "method": "dismiss", "params": null})
+        );
+    }
+
+    #[test]
+    fn search_params_round_trip_borrowed_text_and_optional_stream_ids() {
+        for (text, search_id, expected) in [
+            ("foo bar", None, json!({"text": "foo bar"})),
+            (
+                "foo bar",
+                Some(17),
+                json!({"text": "foo bar", "search_id": 17}),
+            ),
+            ("", Some(18), json!({"text": "", "search_id": 18})),
+        ] {
+            let params = serde_json::to_value(SearchQuery { text, search_id }).unwrap();
+            assert_eq!(params, expected);
+            let query: SearchQuery = serde_json::from_value(params).unwrap();
+            assert_eq!(query.text, text);
+            assert_eq!(query.search_id, search_id);
+        }
     }
 
     #[test]

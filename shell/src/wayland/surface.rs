@@ -14,7 +14,7 @@ use wayland_client::protocol::{wl_output, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 use wayrun_core::trim_allocator;
 
-use crate::session::{backend, ipc};
+use crate::session::ipc;
 use wayrun_ui::render;
 
 use super::{Damage, Shell, scale};
@@ -147,7 +147,7 @@ impl Shell {
         self.text.clear_cache();
         self.markdown.clear();
         // The dismissal cancels the core's pending search and reaps the warm hosts.
-        backend::dismiss();
+        self.backend.dismiss();
         self.app.hidden();
         ipc::VISIBLE.store(false, Ordering::Relaxed);
 

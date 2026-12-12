@@ -190,11 +190,15 @@ impl State {
         }
     }
 
-    /// An empty search cancels the backend request and has no reply to wait for.
+    /// A cancelled or unsent query has no reply to wait for.
+    pub fn clear_search(&mut self, now: Instant) {
+        self.cancel_panel_resume();
+        self.apply_results(Vec::new(), now);
+    }
+
     pub fn query_sent(&mut self, change: QueryChange<'_>, id: u64, now: Instant) -> QueryUpdate {
         if self.query.is_empty() {
-            self.cancel_panel_resume();
-            self.apply_results(Vec::new(), now);
+            self.clear_search(now);
             return QueryUpdate::Cleared;
         }
         match change {

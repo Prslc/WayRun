@@ -3,20 +3,23 @@ use std::time::{Duration, Instant};
 use calloop::timer::{TimeoutAction, Timer};
 
 use crate::app;
-use crate::session::backend;
 use wayrun_core::wire::Action;
 
 use super::Shell;
 
 impl Shell {
-    /// All editing paths (typing, paste, IME) send one search line.
+    /// All editing paths (typing, paste, IME) start a new search.
     pub(super) fn query_changed(&mut self) {
         self.send_query(app::QueryChange::Edit);
     }
 
     fn send_query(&mut self, change: app::QueryChange<'_>) {
         let now = Instant::now();
-        let search_id = backend::search(&self.app.query);
+        let Some(search_id) = self.backend.search(&self.app.query) else {
+            self.app.clear_search(now);
+            self.redraw();
+            return;
+        };
         match self.app.query_sent(change, search_id, now) {
             app::QueryUpdate::Cleared => self.redraw(),
             app::QueryUpdate::Continued => {}
@@ -37,9 +40,9 @@ impl Shell {
     /// Usage recording first, then exactly one command line to the core.
     pub(super) fn launch_row(&mut self, launch: app::Launch, now: Instant) {
         if let Some(target) = &launch.record {
-            backend::record(target);
+            self.backend.record(target);
         }
-        backend::command(&launch.effective);
+        self.backend.command(&launch.effective);
         self.schedule_dismiss(now);
     }
 
@@ -98,19 +101,19 @@ impl Shell {
         let Some((plugin, action_id)) = self.app.selected_default() else {
             return;
         };
-        backend::default(plugin, action_id);
+        self.backend.set_default(plugin, action_id);
         self.send_query(app::QueryChange::RefreshPanel(&action));
     }
 
     /// Ctrl+C/X: hand the selected text to the core's `copy` command, which
     /// writes it with `wl-copy`. Whether there was a selection to copy.
-    pub(super) fn copy_selection(&self) -> bool {
+    pub(super) fn copy_selection(&mut self) -> bool {
         let Some((start, end)) = self.app.selection() else {
             return false;
         };
 
         let text = self.app.query[start..end].to_string();
-        backend::command(&Action::Copy { text });
+        self.backend.command(&Action::Copy { text });
         true
     }
 }

@@ -5,7 +5,7 @@ use std::thread;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::system;
-use crate::wire::{ResultItem, SearchResults, ThemeConfig};
+use crate::wire::{ResultItem, RpcNotification, SearchResults, ThemeConfig};
 
 /// Serialize `payload` onto the stdout stream owned by [`spawn_writer`].
 pub async fn emit(tx: &mpsc::Sender<String>, payload: &impl serde::Serialize) {
@@ -14,22 +14,9 @@ pub async fn emit(tx: &mpsc::Sender<String>, payload: &impl serde::Serialize) {
     }
 }
 
-/// A core-to-UI notification: no `id`, so no reply is expected. `params` is
-/// serialized straight from the typed value, with no `Value` tree in between.
-#[derive(serde::Serialize)]
-pub struct Notification<T> {
-    jsonrpc: &'static str,
-    method: &'static str,
-    params: T,
-}
-
 /// The `theme` notification, shared with the file watcher's live re-emit.
-pub fn theme_notification() -> Notification<ThemeConfig> {
-    Notification {
-        jsonrpc: "2.0",
-        method: "theme",
-        params: system::theme::load_theme(),
-    }
+pub fn theme_notification() -> RpcNotification<ThemeConfig> {
+    RpcNotification::new("theme", system::theme::load_theme())
 }
 
 pub async fn emit_results(
@@ -47,27 +34,10 @@ pub async fn emit_results(
     // search ID can distinguish replies already queued before a cancellation.
     match search_id {
         Some(search_id) => {
-            emit(
-                tx,
-                &Notification {
-                    jsonrpc: "2.0",
-                    method,
-                    params: SearchResults { search_id, items },
-                },
-            )
-            .await;
+            let params = SearchResults { search_id, items };
+            emit(tx, &RpcNotification::new(method, params)).await;
         }
-        None => {
-            emit(
-                tx,
-                &Notification {
-                    jsonrpc: "2.0",
-                    method,
-                    params: items,
-                },
-            )
-            .await;
-        }
+        None => emit(tx, &RpcNotification::new(method, items)).await,
     }
 }
 
@@ -77,12 +47,8 @@ pub struct ImageReady<'a> {
 }
 
 /// A background image fetch landed; the shell drops its cached miss for `path`.
-pub fn image_ready_notification(path: &str) -> Notification<ImageReady<'_>> {
-    Notification {
-        jsonrpc: "2.0",
-        method: "image_ready",
-        params: ImageReady { path },
-    }
+pub fn image_ready_notification(path: &str) -> RpcNotification<ImageReady<'_>> {
+    RpcNotification::new("image_ready", ImageReady { path })
 }
 
 /// Drain sentinel: the writer flushes and returns. The watchers hold sender

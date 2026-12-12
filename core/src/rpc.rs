@@ -6,7 +6,7 @@ use tokio::task::JoinSet;
 
 use crate::plugin::Emit;
 use crate::protocol;
-use crate::wire::{Action, ResultItem};
+use crate::wire::{Action, DefaultParams, RecordParams, ResultItem, SearchQuery};
 
 const PARSE_ERROR: (i64, &str) = (-32700, "Parse error");
 const INVALID_REQUEST: (i64, &str) = (-32600, "Invalid Request");
@@ -46,12 +46,6 @@ async fn respond_ok<T: serde::Serialize>(tx: &mpsc::Sender<String>, id: Value, r
     .await;
 }
 
-#[derive(Clone, Deserialize)]
-struct SearchQuery {
-    text: String,
-    search_id: Option<u64>,
-}
-
 fn search_query(params: Option<&Value>) -> Result<Option<SearchQuery>, ()> {
     match params {
         None | Some(Value::Null) => Ok(None),
@@ -62,30 +56,23 @@ fn search_query(params: Option<&Value>) -> Result<Option<SearchQuery>, ()> {
     }
 }
 
-/// The `record` method's params: a `{"on_click": Action}` object.
 fn record_param(params: Option<&Value>) -> Result<Action, ()> {
-    match params {
-        Some(Value::Object(map)) => map
-            .get("on_click")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .ok_or(()),
-        _ => Err(()),
-    }
+    let Some(params @ Value::Object(_)) = params else {
+        return Err(());
+    };
+    let record: RecordParams = RecordParams::deserialize(params).map_err(|_| ())?;
+    Ok(record.on_click)
 }
 
-fn string_param(params: Option<&Value>, key: &str) -> Result<String, ()> {
-    match params {
-        Some(Value::Object(map)) => map
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .ok_or(()),
-        _ => Err(()),
-    }
+fn default_params(params: Option<&Value>) -> Result<DefaultParams<'_>, ()> {
+    let Some(params @ Value::Object(_)) = params else {
+        return Err(());
+    };
+    DefaultParams::deserialize(params).map_err(|_| ())
 }
 
-fn command_payload(params: Option<Value>) -> Result<Action, ()> {
-    serde_json::from_value(params.ok_or(())?).map_err(|_| ())
+fn command_payload(params: Option<&Value>) -> Result<Action, ()> {
+    Action::deserialize(params.ok_or(())?).map_err(|_| ())
 }
 
 /// Handle one JSON-RPC 2.0 line. A line that is not valid JSON answers the
@@ -153,7 +140,7 @@ pub async fn handle(
             }
         }
         "command" => {
-            let Ok(command) = command_payload(params.cloned()) else {
+            let Ok(command) = command_payload(params) else {
                 if has_id {
                     respond(tx, id, Err(INVALID_PARAMS)).await;
                 }
@@ -191,29 +178,18 @@ pub async fn handle(
             });
         }
         "default" => {
-            // scope is the owning plugin id; a null action_id clears the default
-            let Ok(scope) = string_param(params, "scope") else {
+            let Ok(DefaultParams { scope, action_id }) = default_params(params) else {
                 if has_id {
                     respond(tx, id, Err(INVALID_PARAMS)).await;
                 }
                 return;
             };
-            let action_id = match params.as_ref().and_then(|params| params.get("action_id")) {
-                None | Some(Value::Null) => None,
-                Some(Value::String(action_id)) => Some(action_id.as_str()),
-                Some(_) => {
-                    if has_id {
-                        respond(tx, id, Err(INVALID_PARAMS)).await;
-                    }
-                    return;
-                }
-            };
             match action_id {
                 Some(action_id) => {
-                    let _ = crate::system::db::defaults::set(&scope, action_id);
+                    let _ = crate::system::db::defaults::set(scope, action_id);
                 }
                 None => {
-                    let _ = crate::system::db::defaults::clear(&scope);
+                    let _ = crate::system::db::defaults::clear(scope);
                 }
             }
             if has_id {
@@ -553,6 +529,18 @@ mod tests {
         assert_eq!(v["error"]["code"], -32601);
     }
 
+    #[test]
+    fn command_takes_the_action_directly_and_preserves_nested_plugin_data() {
+        let action = Action::Plugin {
+            plugin: "notes".into(),
+            action: "save".into(),
+            payload: Some(json!({"lines": ["a\nb", "c"], "flags": {"pinned": true}})),
+        };
+        let params = serde_json::to_value(&action).unwrap();
+        assert_eq!(command_payload(Some(&params)).unwrap(), action);
+        assert!(command_payload(Some(&json!({ "on_click": params }))).is_err());
+    }
+
     #[tokio::test]
     async fn a_command_with_a_bad_payload_returns_32602() {
         let msgs =
@@ -568,7 +556,7 @@ mod tests {
         )
         .await;
         let v: Value = serde_json::from_str(&msgs[0]).unwrap();
-        assert_eq!(v["result"], Value::Null);
+        assert_eq!(v, json!({"jsonrpc": "2.0", "id": 4, "result": null}));
     }
 
     #[tokio::test]
@@ -578,7 +566,29 @@ mod tests {
         )
         .await;
         let v: Value = serde_json::from_str(&msgs[0]).unwrap();
-        assert_eq!(v["result"], Value::Null);
+        assert_eq!(v, json!({"jsonrpc": "2.0", "id": 5, "result": null}));
+    }
+
+    #[test]
+    fn default_params_round_trip_set_and_clear() {
+        let scope = "file-search";
+        for action_id in [Some("terminal"), None] {
+            let params = serde_json::to_value(DefaultParams { scope, action_id }).unwrap();
+            assert_eq!(params, json!({"scope": scope, "action_id": action_id}));
+            let decoded = default_params(Some(&params)).unwrap();
+            assert_eq!(decoded.scope, scope);
+            assert_eq!(decoded.action_id, action_id);
+        }
+
+        let legacy = json!({"scope": scope, "extra": true});
+        assert_eq!(default_params(Some(&legacy)).unwrap().action_id, None);
+    }
+
+    #[test]
+    fn default_params_require_an_object_with_a_string_scope() {
+        for params in [json!(["scope", "action"]), json!({}), json!({"scope": 1})] {
+            assert!(default_params(Some(&params)).is_err(), "{params}");
+        }
     }
 
     #[tokio::test]
@@ -648,14 +658,25 @@ mod tests {
 
     #[test]
     fn record_param_reads_a_nested_command() {
-        let p: Value = serde_json::from_str(r#"{"on_click":{"type":"run","cmd":"ls"}}"#).unwrap();
-        assert_eq!(
-            record_param(Some(&p)).unwrap(),
-            Action::Run {
-                cmd: "ls".to_string()
-            }
-        );
-        let bare: Value = serde_json::from_str(r#"{"type":"run","cmd":"ls"}"#).unwrap();
-        assert!(record_param(Some(&bare)).is_err());
+        let command = Action::Run { cmd: "ls".into() };
+        let mut params = serde_json::to_value(RecordParams { on_click: &command }).unwrap();
+        assert_eq!(params, json!({"on_click": {"type": "run", "cmd": "ls"}}));
+        assert_eq!(record_param(Some(&params)).unwrap(), command);
+        params["extra"] = json!(true);
+        assert_eq!(record_param(Some(&params)).unwrap(), command);
+    }
+
+    #[test]
+    fn record_requires_an_object_with_a_valid_on_click() {
+        assert!(record_param(None).is_err());
+        for params in [
+            Value::Null,
+            json!({"type": "run", "cmd": "ls"}),
+            json!([{"type": "run", "cmd": "ls"}]),
+            json!({"on_click": null}),
+            json!({"on_click": {"type": "run"}}),
+        ] {
+            assert!(record_param(Some(&params)).is_err(), "{params}");
+        }
     }
 }

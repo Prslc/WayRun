@@ -219,14 +219,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, Shell> = EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
 
-    let (backend_tx, backend_channel) = calloop::channel::channel();
+    let (backend_tx, backend_channel) = backend::event_channel();
     let (paste_tx, paste_channel) = calloop::channel::channel();
     let (icon_tx, icon_channel) = calloop::channel::channel();
     let (appearance_tx, appearance_channel) = calloop::channel::channel();
 
     loop_handle.insert_source(backend_channel, |event, _, state: &mut Shell| {
         if let ChannelEvent::Msg(event) = event {
-            state.on_backend(event);
+            state.on_backend(event.into_event());
         }
     })?;
     loop_handle.insert_source(ipc_channel, |event, _, state: &mut Shell| {
@@ -253,12 +253,21 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let icon_jobs = wayrun_ui::icons::spawn_worker(move |result| icon_tx.send(result).is_ok());
     let paste_jobs = session::clipboard::spawn(paste_tx);
-    let mut shell = Shell::new(&conn, &qh, &loop_handle, &globals, paste_jobs, icon_jobs)?;
+    let (client, requests) = backend::prepare();
+    let mut shell = Shell::new(
+        &conn,
+        &qh,
+        &loop_handle,
+        &globals,
+        paste_jobs,
+        icon_jobs,
+        client,
+    )?;
     shell.on_appearance(config::load(), Instant::now());
     // Held for the process's life: dropping it stops live config updates.
     let _appearance_watcher = config::watch(appearance_tx);
 
-    backend::start(backend_tx);
+    backend::start(backend_tx, requests);
 
     if !resident {
         shell.open(Instant::now());

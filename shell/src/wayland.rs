@@ -35,7 +35,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use crate::app::{self, State as Launcher};
-use crate::session::backend::BackendEvent;
+use crate::session::backend::{BackendClient, BackendEvent};
 use crate::session::ipc;
 use crate::wayland::ime::{Pending, TextInputState};
 use wayrun_core::wire::{IconShape, ResultItem, SearchResults};
@@ -207,6 +207,7 @@ pub struct Shell {
     text: TextEngine,
     markdown: MarkdownCache,
     app: Launcher,
+    backend: BackendClient,
     resident: bool,
     /// `WAYRUN_IME_LOG=1`: every text-input event and the state `done` left; the
     /// preedit path cannot be driven from here, so it is the only diagnosis.
@@ -235,6 +236,7 @@ impl Shell {
         globals: &GlobalList,
         paste_jobs: mpsc::Sender<u64>,
         icon_jobs: mpsc::Sender<(u64, IconKey)>,
+        backend: BackendClient,
     ) -> Result<Self, Box<dyn Error>> {
         let compositor = CompositorState::bind(globals, qh)?;
         let shm = Shm::bind(globals, qh)?;
@@ -295,6 +297,7 @@ impl Shell {
             text: TextEngine::default(),
             markdown: MarkdownCache::default(),
             app: Launcher::new(),
+            backend,
             resident: env::var_os("WAYRUN_RESIDENT").is_some(),
             ime_log: env::var_os("WAYRUN_IME_LOG").is_some(),
             started: Instant::now(),
@@ -330,8 +333,8 @@ impl Shell {
                 self.icons.forget(&path);
                 self.redraw();
             }
-            BackendEvent::CoreExited => {
-                eprintln!("wayrun: the core exited");
+            BackendEvent::Disconnected => {
+                eprintln!("wayrun: the core disconnected");
                 process::exit(1);
             }
         }

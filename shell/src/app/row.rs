@@ -444,6 +444,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unsent_query_discards_partial_rows_and_held_enter() {
+        let mut state = state();
+        let now = Instant::now();
+        state.query = "old".into();
+        state.search_sent(1, now);
+        let rows = vec![item("old", None, Some(run("old")), None)];
+        state.apply_partial(rows.clone(), now);
+        assert!(state.submit_row().is_none());
+
+        state.query = "new".into();
+        state.clear_search(now);
+        assert_eq!(state.query, "new");
+        assert_eq!(state.search_started(), None);
+        assert!(state.rows.is_empty());
+        assert_eq!(
+            state.receive_results(reply(1, rows), true, now),
+            ResultUpdate::Ignored
+        );
+        assert!(state.submit_row().is_none());
+    }
+
+    #[test]
     fn clearing_and_reopening_invalidate_the_pending_search() {
         let mut state = state();
         let now = Instant::now();
