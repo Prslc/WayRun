@@ -37,7 +37,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use crate::app::{self, State as Launcher};
 use crate::session::backend::BackendEvent;
 use crate::session::ipc;
-use crate::wayland::ime::Pending;
+use crate::wayland::ime::{Pending, TextInputState};
 use wayrun_core::wire::{IconShape, ResultItem, SearchResults};
 use wayrun_ui::config::{AppearanceConfig, Mode};
 use wayrun_ui::icons::{IconCache, IconKey};
@@ -200,7 +200,7 @@ pub struct Shell {
     shm_format: wl_shm::Format,
     format_chosen: bool,
     blur_sent: Option<(i32, i32, i32, i32)>,
-    ime_cursor_sent: Option<(i32, i32, i32, i32)>,
+    ime_state: TextInputState,
     wheel_accum: f32,
     pending: Pending,
     icons: IconCache,
@@ -288,7 +288,7 @@ impl Shell {
             shm_format: wl_shm::Format::Argb8888,
             format_chosen: false,
             blur_sent: None,
-            ime_cursor_sent: None,
+            ime_state: TextInputState::default(),
             wheel_accum: 0.0,
             pending: Pending::default(),
             icons: IconCache::new(icon_jobs),
@@ -341,11 +341,13 @@ impl Shell {
     /// A payload from the core; `final_payload` says whether the search ended.
     fn on_results(&mut self, payload: SearchResults<Vec<ResultItem>>, final_payload: bool) -> bool {
         let now = Instant::now();
-        if self.layer.is_none() || !self.app.receive_results(payload, final_payload, now) {
+        if self.layer.is_none() {
             return false;
         }
-        if final_payload && self.app.take_held_submit() {
-            self.submit(now);
+        match self.app.receive_results(payload, final_payload, now) {
+            app::ResultUpdate::Ignored => return false,
+            app::ResultUpdate::Applied => {}
+            app::ResultUpdate::Submit(launch) => self.launch_row(launch, now),
         }
         let font = &self.app.presentation.appearance.font;
         let scale = self.app.scale_factor();
@@ -405,6 +407,7 @@ impl Shell {
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
         self.app.insert(text.trim());
+        self.ime_field_edited();
         self.redraw();
         self.query_changed();
     }
@@ -429,6 +432,7 @@ impl Shell {
     pub fn redraw(&mut self) {
         self.needs_present = true;
         self.pump();
+        self.sync_ime(false);
         let _ = self.conn.flush();
     }
 

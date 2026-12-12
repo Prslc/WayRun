@@ -78,7 +78,6 @@ impl Shell {
         // one's: present/blit would attach a buffer before the first configure.
         self.configured = false;
         self.blur_sent = None;
-        self.ime_cursor_sent = None;
         self.first_frame_logged = false;
         // The previous surface may have left a callback outstanding; nothing
         // will answer it, so the new show starts unpaced.
@@ -105,7 +104,6 @@ impl Shell {
         if let Some(layer) = self.layer.as_ref() {
             layer.commit();
         }
-        self.enable_ime();
         self.arm_timer();
     }
 

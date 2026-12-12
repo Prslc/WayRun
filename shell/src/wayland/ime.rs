@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::backend::ObjectData;
 use wayland_client::globals::{BindError, GlobalList};
 use wayland_client::{Connection, QueueHandle};
@@ -9,7 +10,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::{
     self, ZwpTextInputManagerV3,
 };
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
-    self, ContentHint, ContentPurpose, ZwpTextInputV3,
+    self, ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3,
 };
 
 use wayrun_ui::render;
@@ -121,44 +122,117 @@ pub fn content_type() -> (ContentHint, ContentPurpose) {
     (ContentHint::None, ContentPurpose::Normal)
 }
 
+const SURROUNDING_LIMIT: usize = 4000;
+
+fn surrounding_text(text: &str, cursor: usize, anchor: usize) -> (&str, i32, i32) {
+    let start = cursor.min(anchor);
+    let end = cursor.max(anchor);
+    let selection = end - start;
+    if selection > SURROUNDING_LIMIT {
+        // The complete selection cannot fit in a text-input request.
+        return ("", 0, 0);
+    }
+    let spare = SURROUNDING_LIMIT - selection;
+    let start = text.ceil_char_boundary(
+        start
+            .saturating_sub(spare / 2)
+            .min(text.len().saturating_sub(SURROUNDING_LIMIT)),
+    );
+    let end = text.floor_char_boundary(start.saturating_add(SURROUNDING_LIMIT));
+    (
+        &text[start..end],
+        (cursor - start) as i32,
+        (anchor - start) as i32,
+    )
+}
+
+#[derive(Default)]
+pub(super) struct TextInputState {
+    focused: bool,
+    serial: u32,
+    updates_deferred: bool,
+    surrounding: Option<(String, i32, i32)>,
+    cursor_rect: Option<(i32, i32, i32, i32)>,
+    cause: Option<ChangeCause>,
+}
+
+impl TextInputState {
+    fn reset_focus(&mut self, focused: bool) {
+        *self = Self {
+            focused,
+            serial: self.serial,
+            ..Self::default()
+        };
+    }
+
+    fn commit(&mut self, ime: &ZwpTextInputV3) {
+        ime.commit();
+        self.serial = self.serial.wrapping_add(1);
+    }
+}
+
 impl Shell {
-    pub(super) fn enable_ime(&mut self) {
+    fn enable_ime(&mut self) {
         let Some(ime) = self.ime.as_ref() else { return };
         let (hint, purpose) = content_type();
+        self.ime_state.reset_focus(true);
         ime.enable();
         ime.set_content_type(hint, purpose);
-        ime.commit();
-        self.ime_cursor_sent = None;
+        self.sync_ime(true);
     }
 
     pub(super) fn disable_ime(&mut self) {
-        if let Some(ime) = self.ime.as_ref() {
+        if self.ime_state.focused
+            && let Some(ime) = self.ime.as_ref()
+        {
             ime.disable();
-            ime.commit();
+            self.ime_state.commit(ime);
         }
-        self.ime_cursor_sent = None;
+        self.ime_state.reset_focus(false);
     }
 
-    /// Tell the IME where the caret is, using the renderer's own caret geometry so
-    /// a scrolled field cannot strand it; deduped like the blur region.
-    pub(super) fn sync_ime_cursor(&mut self) {
+    pub(super) fn ime_field_edited(&mut self) {
+        self.ime_state.cause = Some(ChangeCause::Other);
+    }
+
+    pub(super) fn sync_ime(&mut self, update_cursor: bool) {
         let Some(ime) = self.ime.as_ref() else { return };
-        if self.layer.is_none() {
+        if !self.ime_state.focused || self.ime_state.updates_deferred {
             return;
         }
 
-        let frame = self.app.frame(Instant::now());
-        let (x, y, width, height) = render::caret_rect(&frame, &mut self.text);
-        // 4px-quantised, like the blur region: a present must not commit a
-        // text-input state change of its own.
-        let key = (x / 4, y / 4, width, height);
-        if self.ime_cursor_sent == Some(key) {
-            return;
+        let (text, cursor, anchor) = surrounding_text(
+            &self.app.query,
+            self.app.caret,
+            self.app.anchor.unwrap_or(self.app.caret),
+        );
+        let mut changed = false;
+        let previous = self
+            .ime_state
+            .surrounding
+            .as_ref()
+            .map(|(text, cursor, anchor)| (text.as_str(), *cursor, *anchor));
+        if previous != Some((text, cursor, anchor)) {
+            let text = text.to_owned();
+            ime.set_text_change_cause(self.ime_state.cause.take().unwrap_or(ChangeCause::Other));
+            ime.set_surrounding_text(text.clone(), cursor, anchor);
+            self.ime_state.surrounding = Some((text, cursor, anchor));
+            changed = true;
         }
 
-        ime.set_cursor_rectangle(x, y, width, height);
-        ime.commit();
-        self.ime_cursor_sent = Some(key);
+        if update_cursor {
+            let frame = self.app.frame(Instant::now());
+            let (x, y, width, height) = render::caret_rect(&frame, &mut self.text);
+            let key = (x / 4, y / 4, width, height);
+            if self.ime_state.cursor_rect != Some(key) {
+                ime.set_cursor_rectangle(x, y, width, height);
+                self.ime_state.cursor_rect = Some(key);
+                changed = true;
+            }
+        }
+        if changed {
+            self.ime_state.commit(ime);
+        }
     }
 
     pub fn ime_event(&mut self, event: zwp_text_input_v3::Event) {
@@ -167,13 +241,23 @@ impl Shell {
         }
 
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => self.enable_ime(),
+            zwp_text_input_v3::Event::Enter { surface } => {
+                if self
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| layer.wl_surface() == &surface)
+                {
+                    self.enable_ime();
+                }
+            }
             zwp_text_input_v3::Event::Leave { .. } => {
+                self.ime_state.reset_focus(false);
                 self.pending.clear();
                 self.app.preedit = None;
                 self.app.preedit_active = false;
                 self.redraw();
             }
+            _ if !self.ime_state.focused => {}
             zwp_text_input_v3::Event::PreeditString {
                 text,
                 cursor_begin,
@@ -191,15 +275,20 @@ impl Shell {
             } => {
                 self.pending.stage_delete(before_length, after_length);
             }
-            zwp_text_input_v3::Event::Done { .. } => self.ime_done(),
+            zwp_text_input_v3::Event::Done { serial } => self.ime_done(serial),
             _ => {}
         }
     }
 
     /// `done` is the only point at which the staged state may be applied.
-    fn ime_done(&mut self) {
+    fn ime_done(&mut self, serial: u32) {
+        self.ime_state.updates_deferred = serial != self.ime_state.serial;
         let (delete, commit, preedit) = self.pending.resolve();
+        let selection = (self.app.caret, self.app.anchor);
         let edited = self.apply_staged(delete, commit);
+        if edited || selection != (self.app.caret, self.app.anchor) {
+            self.ime_state.cause = Some(ChangeCause::InputMethod);
+        }
 
         match preedit {
             PreeditAction::Set(preedit) => {
@@ -244,7 +333,34 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pending, PreeditAction};
+    use super::{Pending, PreeditAction, SURROUNDING_LIMIT, surrounding_text};
+
+    #[test]
+    fn surrounding_text_uses_utf8_bytes_and_preserves_selection_direction() {
+        assert_eq!(surrounding_text("A你好B", 1, 7), ("A你好B", 1, 7));
+        assert_eq!(surrounding_text("A你好B", 7, 1), ("A你好B", 7, 1));
+        assert_eq!(surrounding_text("", 0, 0), ("", 0, 0));
+    }
+
+    #[test]
+    fn long_surrounding_text_keeps_the_complete_selection_on_character_boundaries() {
+        let text = "你".repeat(3000);
+        let (window, cursor, anchor) = surrounding_text(&text, 4500, 6000);
+        assert!(window.len() <= SURROUNDING_LIMIT);
+        assert_eq!(&window[cursor as usize..anchor as usize], &text[4500..6000]);
+        assert!(cursor > 0 && (anchor as usize) < window.len());
+
+        let (window, cursor, anchor) = surrounding_text(&text, text.len(), text.len());
+        assert!(window.len() <= SURROUNDING_LIMIT);
+        assert_eq!(cursor as usize, window.len());
+        assert_eq!(anchor, cursor);
+    }
+
+    #[test]
+    fn a_selection_larger_than_the_protocol_limit_sends_empty_context() {
+        let text = "你".repeat(3000);
+        assert_eq!(surrounding_text(&text, 0, text.len()), ("", 0, 0));
+    }
 
     #[test]
     fn a_bare_done_ends_the_composition() {

@@ -11,15 +11,17 @@ mod test_support;
 use std::env;
 use std::time::{Duration, Instant};
 
-use wayrun_core::wire::{Action, Preview, ResultItem, TextFormat};
+use wayrun_core::wire::{ActionItem, Preview, ResultItem, TextFormat};
 use wayrun_ui::geom::Layout;
 use wayrun_ui::present::{Presentation, RowMotion};
 use wayrun_ui::view::{Body, FieldView, FooterView, Frame, ListView, PanelView, PreviewView};
 
 use self::menu::PanelKey;
+use self::row::ResultId;
 
 pub use self::cursor::{Cursor, Hover, whole_rows};
 pub use self::menu::{Menu, MenuEnter, effective_action};
+pub use self::row::{Launch, ResultUpdate};
 
 /// Launch dismissals wait this long before the surface goes away.
 pub const EXIT_DELAY_MS: u64 = 150;
@@ -28,8 +30,22 @@ pub const CARET_BLINK_MS: u64 = 500;
 /// How long a search may run before the footer says it is still working.
 pub const SEARCH_LOADING_DELAY: Duration = Duration::from_millis(150);
 
+pub enum QueryChange<'a> {
+    Edit,
+    RefreshPanel(&'a ActionItem),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryUpdate {
+    Cleared,
+    Started,
+    Continued,
+}
+
 struct PendingSearch {
     id: u64,
+    /// Text at the time Enter was pressed, in case an edit precedes dispatch.
+    held_query: Option<String>,
     /// Keystrokes inside one wait share the footer's loading clock.
     started: Instant,
 }
@@ -52,7 +68,7 @@ pub struct State {
     pub menu: Option<Menu>,
     /// The panel's row and entry, held across the re-emit a panel action sends,
     /// so the panel comes back where the user left it instead of dropping.
-    panel_resume: Option<(Action, PanelKey)>,
+    panel_resume: Option<(ResultId, PanelKey)>,
     /// The appearance and motion state a frame is drawn from.
     pub presentation: Presentation,
     /// The layer surface's logical size.
@@ -83,8 +99,6 @@ pub struct State {
     pub caret_visible: bool,
     pub caret_at: Instant,
     search: Option<PendingSearch>,
-    /// The query Enter was pressed for while its payload was still pending.
-    submit_held: Option<String>,
     pub dismiss_at: Option<Instant>,
 }
 
@@ -117,7 +131,6 @@ impl State {
             caret_visible: true,
             caret_at: now,
             search: None,
-            submit_held: None,
             dismiss_at: None,
         }
     }
@@ -177,15 +190,33 @@ impl State {
         }
     }
 
+    /// An empty search cancels the backend request and has no reply to wait for.
+    pub fn query_sent(&mut self, change: QueryChange<'_>, id: u64, now: Instant) -> QueryUpdate {
+        if self.query.is_empty() {
+            self.cancel_panel_resume();
+            self.apply_results(Vec::new(), now);
+            return QueryUpdate::Cleared;
+        }
+        match change {
+            QueryChange::Edit => self.cancel_panel_resume(),
+            QueryChange::RefreshPanel(action) => self.keep_panel(action),
+        }
+        if self.search_sent(id, now) {
+            QueryUpdate::Started
+        } else {
+            QueryUpdate::Continued
+        }
+    }
+
     /// Note a sent search: the first of a wait starts the loading clock, and a
     /// later keystroke leaves it alone. Returns whether the clock started.
-    pub fn search_sent(&mut self, id: u64, now: Instant) -> bool {
+    fn search_sent(&mut self, id: u64, now: Instant) -> bool {
         let started = self.search_started();
         self.search = Some(PendingSearch {
             id,
+            held_query: None,
             started: started.unwrap_or(now),
         });
-        self.cancel_held_submit();
         started.is_none()
     }
 
@@ -300,7 +331,6 @@ impl State {
         self.hovered = None;
         self.dismiss_at = None;
         self.search = None;
-        self.submit_held = None;
         self.presentation.begin_show(now);
         self.presentation.snap_to(self.content_height(), now);
         self.split_drawn = false;
@@ -312,7 +342,6 @@ impl State {
     pub fn hidden(&mut self) {
         self.dismiss_at = None;
         self.search = None;
-        self.submit_held = None;
         self.menu = None;
         // A reply that arrives while hidden must not resurrect the panel.
         self.panel_resume = None;
@@ -333,6 +362,7 @@ impl State {
 }
 
 #[cfg(test)]
+    use wayrun_core::wire::Action;
 mod tests {
     use super::*;
 

@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spends less time waiting for the latest results.
 - An exact `f` or `d` query returns an existing path of the requested type
   without waiting for the file index to load or check directory changes.
+- Wayland input methods receive context around the query and its selection.
+  Ctrl+Space and Alt+Space no longer insert a space in the search field.
+- After changing a default action, the action panel restores the selected entry
+  when the final streaming reply matches the rows already on screen.
 - When the core's input closes, outstanding commands share a five-second
   shutdown budget instead of each adding its own wait.
 - External plugin replies and streaming updates are matched to their current

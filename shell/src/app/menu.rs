@@ -1,7 +1,7 @@
-use wayrun_core::wire::{Action, ActionItem, ResultItem};
+use wayrun_core::wire::{ActionItem, ResultItem};
 
-use super::State;
 use super::cursor::Cursor;
+use super::{Launch, ResultId, State};
 
 /// The action panel (Wox-style) opened with Shift+Enter over the selected row,
 /// `levels` stacking each open group over the one that opened it.
@@ -62,32 +62,36 @@ impl Menu {
 /// What Enter in the panel did.
 pub enum MenuEnter {
     /// Run this entry's command.
-    Run(Box<ActionItem>),
+    Run(Launch),
     /// Step into the highlighted group.
     Opened,
     /// Nothing was selected.
     Nothing,
 }
 
-/// A panel entry, named so a re-emit can find it again: an action id survives
-/// verbatim; the row's command is the id-less `Primary`.
+/// Action ids are local to a default scope. Only the row command needs no id.
 pub(super) enum PanelKey {
-    Id(String),
+    Scoped { scope: String, id: String },
     Primary,
 }
 
 impl PanelKey {
-    fn of(action: &ActionItem) -> Self {
-        match action.id.clone() {
-            Some(id) => PanelKey::Id(id),
-            None => PanelKey::Primary,
+    fn of(row: &ResultItem, action: &ActionItem) -> Option<Self> {
+        match &action.id {
+            Some(id) => Some(Self::Scoped {
+                scope: action.plugin.clone()?,
+                id: id.clone(),
+            }),
+            None => is_row_command(row, action).then_some(Self::Primary),
         }
     }
 
-    fn matches(&self, action: &ActionItem) -> bool {
+    fn matches(&self, row: &ResultItem, action: &ActionItem) -> bool {
         match self {
-            PanelKey::Id(id) => action.id.as_deref() == Some(id.as_str()),
-            PanelKey::Primary => action.id.is_none(),
+            Self::Scoped { scope, id } => {
+                action.plugin.as_ref() == Some(scope) && action.id.as_ref() == Some(id)
+            }
+            Self::Primary => action.id.is_none() && is_row_command(row, action),
         }
     }
 }
@@ -138,12 +142,13 @@ pub fn effective_action(row: &ResultItem) -> Option<&ActionItem> {
 }
 
 /// The index per level from the root to the entry a panel key names.
-fn key_path(actions: &[ActionItem], key: &PanelKey) -> Option<Vec<usize>> {
+fn key_path(row: &ResultItem, actions: &[ActionItem], key: &PanelKey) -> Option<Vec<usize>> {
     for (index, action) in actions.iter().enumerate() {
-        if key.matches(action) {
-            return Some(vec![index]);
-        }
-        if let Some(mut rest) = key_path(&action.children, key) {
+        if action.children.is_empty() {
+            if action.action.is_some() && key.matches(row, action) {
+                return Some(vec![index]);
+            }
+        } else if let Some(mut rest) = key_path(row, &action.children, key) {
             rest.insert(0, index);
             return Some(rest);
         }
@@ -154,6 +159,11 @@ fn key_path(actions: &[ActionItem], key: &PanelKey) -> Option<Vec<usize>> {
 impl State {
     /// Open the selected row's action panel; whether it had one to open.
     pub fn open_actions(&mut self) -> bool {
+        if self.preedit_active {
+            return false;
+        }
+        // Shift+Enter replaces a held Enter even if this row has no actions.
+        self.cancel_held_submit();
         let Some(row) = self.rows.get(self.cursor.selected) else {
             return false;
         };
@@ -171,43 +181,42 @@ impl State {
         true
     }
 
+    /// An explicit close also cancels a resume waiting for the final payload.
+    pub fn close_actions(&mut self) -> bool {
+        self.cancel_panel_resume();
+        self.menu.take().is_some()
+    }
+
     /// Remember the panel's row and highlighted entry, so the re-emit the action
     /// is about to trigger brings the panel back instead of dropping it.
-    pub fn keep_panel(&mut self, action: &ActionItem) {
-        let key = PanelKey::of(action);
-        let Some(parent) = self.menu.as_ref().map(|menu| menu.parent) else {
-            return;
-        };
-        let Some(on_click) = self.rows.get(parent).and_then(|row| row.on_click.clone()) else {
-            return;
-        };
-        self.panel_resume = Some((on_click, key));
+    pub(super) fn keep_panel(&mut self, action: &ActionItem) {
+        self.panel_resume = self.menu.as_ref().and_then(|menu| {
+            let row = self.rows.get(menu.parent)?;
+            let id = ResultId::for_panel(row)?;
+            id.unique_panel_index(&self.rows)?;
+            Some((id, PanelKey::of(row, action)?))
+        });
     }
 
     /// Drop a pending resume: an edit or a dismissal means the panel must not
     /// come back when the reply it asked for finally lands.
-    pub fn cancel_panel_resume(&mut self) {
+    pub(super) fn cancel_panel_resume(&mut self) {
         self.panel_resume = None;
     }
 
     /// Put the panel back on the row `row_key` names with `key` highlighted and
     /// its group reopened; an entry that did not survive leaves it closed.
-    pub(super) fn resume_panel(&mut self, row_key: &Action, key: &PanelKey) {
-        let Some(index) = self
-            .rows
-            .iter()
-            .position(|row| row.on_click.as_ref() == Some(row_key))
-        else {
+    pub(super) fn resume_panel(&mut self, row_key: &ResultId, key: &PanelKey) {
+        let Some(index) = row_key.unique_panel_index(&self.rows) else {
             return;
         };
         self.cursor.selected = index;
         let Some(row) = self.rows.get(index) else {
             return;
         };
-        if row.actions.is_empty() {
+        let Some(path) = key_path(row, &row.actions, key) else {
             return;
-        }
-        let path = key_path(&row.actions, key).unwrap_or_else(|| vec![0]);
+        };
         let mut levels = vec![MenuLevel {
             title: None,
             actions: row.actions.clone(),
@@ -279,32 +288,36 @@ impl State {
     /// Enter in the panel: step into the highlighted group, or hand back the
     /// command to run.
     pub fn menu_enter(&mut self) -> MenuEnter {
-        let Some(entry) = self.menu.as_ref().and_then(Menu::selected_action) else {
+        let Some(menu) = self.menu.as_mut() else {
+            return MenuEnter::Nothing;
+        };
+        let Some(entry) = menu.selected_action() else {
             return MenuEnter::Nothing;
         };
         if entry.children.is_empty() {
-            return MenuEnter::Run(Box::new(entry.clone()));
+            let (Some(row), Some(command)) = (self.rows.get(menu.parent), entry.action.as_ref())
+            else {
+                return MenuEnter::Nothing;
+            };
+            return MenuEnter::Run(Launch::new(row, command));
         }
         let next = MenuLevel {
             title: Some(entry.title.clone()),
             actions: entry.children.clone(),
             cursor: Cursor::default(),
         };
-        let Some(menu) = &mut self.menu else {
-            return MenuEnter::Nothing;
-        };
         menu.levels.push(next);
         self.menu_contain();
         MenuEnter::Opened
     }
 
-    /// Leave a submenu for the level that opened it; `false` at the root.
+    /// Escape returns to the parent level or closes the root panel.
     pub fn menu_back(&mut self) -> bool {
         let Some(menu) = &mut self.menu else {
             return false;
         };
         if menu.levels.len() <= 1 {
-            return false;
+            return self.close_actions();
         }
         menu.levels.pop();
         self.menu_contain();
@@ -376,7 +389,9 @@ mod tests {
     use crate::app::test_support::{
         file_row, item, plugin_action, run, state, submenu, with_actions,
     };
+    use crate::app::{QueryChange, QueryUpdate, ResultUpdate};
     use std::time::Instant;
+    use wayrun_core::wire::{Action, SearchResults};
 
     #[test]
     fn the_rows_own_command_clears_a_remembered_default() {
@@ -711,6 +726,83 @@ mod tests {
     }
 
     #[test]
+    fn panel_resume_follows_the_scoped_action_into_a_submenu() {
+        let now = Instant::now();
+        let mut state = state();
+        let uri = "file:///tmp/a.txt";
+        let mut chosen = plugin_action("Details", run("details"), "details", false);
+        state.apply_results(vec![file_row(uri, vec![chosen.clone()])], now);
+        assert!(state.open_actions());
+        state.keep_panel(&chosen);
+
+        let mut other = plugin_action("Other", run("other"), "details", false);
+        other.plugin = Some("other-plugin".into());
+        chosen.default = true;
+        let mut group = submenu("More", vec![chosen.clone()]);
+        group.id = chosen.id.clone();
+        state.apply_results(vec![file_row(uri, vec![other, group])], now);
+        assert_eq!(state.menu_title(), Some("More"));
+        assert_eq!(state.selected_action(), Some(chosen));
+    }
+
+    #[test]
+    fn panel_resume_does_not_fall_back_to_another_scope_or_the_first_entry() {
+        let now = Instant::now();
+        let uri = "file:///tmp/a.txt";
+        let chosen = plugin_action("Details", run("details"), "details", false);
+        for id in ["details", "different"] {
+            let mut state = state();
+            state.apply_results(vec![file_row(uri, vec![chosen.clone()])], now);
+            assert!(state.open_actions());
+            state.keep_panel(&chosen);
+            let mut other = plugin_action("Other", run("other"), id, false);
+            other.plugin = Some("other-plugin".into());
+            state.apply_results(vec![file_row(uri, vec![other])], now);
+            assert!(state.menu.is_none());
+        }
+    }
+
+    #[test]
+    fn panel_resume_distinguishes_the_primary_command_from_other_idless_actions() {
+        let now = Instant::now();
+        let mut state = state();
+        let mut row = with_actions(item("File", None, Some(run("open")), None), &["open"]);
+        state.apply_results(vec![row.clone()], now);
+        assert!(state.open_actions());
+        state.keep_panel(&row.actions[0]);
+        let mut other = row.actions[0].clone();
+        other.action = Some(run("other"));
+        row.actions.insert(0, other);
+        state.apply_results(vec![row], now);
+        assert_eq!(state.selected_action().unwrap().action, Some(run("open")));
+    }
+
+    #[test]
+    fn an_ambiguous_row_in_either_snapshot_cannot_resume_a_panel() {
+        let now = Instant::now();
+        let row = |title| {
+            let mut row = item(title, None, Some(run("shared")), None);
+            row.actions = vec![plugin_action("Details", run("details"), "details", false)];
+            row
+        };
+        let single = vec![row("A")];
+        let repeated = vec![row("A"), row("B")];
+        for (old, new) in [(&single, &repeated), (&repeated, &single)] {
+            let mut state = state();
+            state.apply_results(old.clone(), now);
+            state.cursor.selected = old.len() - 1;
+            assert!(state.open_actions());
+            let chosen = state.selected_action().unwrap();
+            state.keep_panel(&chosen);
+            state.apply_results(new.clone(), now);
+            assert!(
+                state.menu.is_none(),
+                "a shared command cannot identify the row"
+            );
+        }
+    }
+
+    #[test]
     fn a_panel_gesture_on_a_vanished_row_leaves_the_panel_closed() {
         let now = Instant::now();
         let mut state = state();
@@ -732,6 +824,38 @@ mod tests {
         state.keep_panel(&chosen);
         state.apply_results(vec![item("b", None, Some(run("b")), None)], now);
         assert!(state.menu.is_none(), "the panel's row is gone");
+    }
+
+    #[test]
+    fn opening_actions_cancels_held_enter_unless_preedit_blocks_it() {
+        let now = Instant::now();
+        for preedit in [false, true] {
+            let mut state = state();
+            state.query = "file".into();
+            let rows = vec![with_actions(
+                item("File", None, Some(run("open")), None),
+                &["Reveal"],
+            )];
+            state.apply_results(rows.clone(), now);
+            state.search_sent(1, now);
+            assert!(state.submit_row().is_none());
+
+            state.preedit_active = preedit;
+            assert_eq!(state.open_actions(), !preedit);
+            assert_eq!(state.menu.is_some(), !preedit);
+            state.preedit_active = false;
+
+            let payload = SearchResults {
+                search_id: 1,
+                items: rows,
+            };
+            let update = state.receive_results(payload, true, now);
+            if preedit {
+                assert!(matches!(update, ResultUpdate::Submit(_)));
+            } else {
+                assert_eq!(update, ResultUpdate::Applied);
+            }
+        }
     }
 
     #[test]
@@ -765,7 +889,11 @@ mod tests {
         assert!(state.open_actions());
         let chosen = state.selected_action().unwrap();
         state.keep_panel(&chosen);
-        state.cancel_panel_resume();
+        state.query = "edited".into();
+        assert_eq!(
+            state.query_sent(QueryChange::Edit, 1, now),
+            QueryUpdate::Started
+        );
         state.apply_results(vec![file_row(uri, vec![reveal(true)])], now);
         assert!(state.menu.is_none(), "an edit cancels the pending resume");
     }
@@ -857,6 +985,39 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_skips_usage_from_both_the_list_and_the_panel() {
+        let mut state = state();
+        let copy = Action::Copy {
+            text: "path".into(),
+        };
+        let mut row = item("File", None, Some(run("open")), None);
+        row.actions = vec![plugin_action("Copy", copy.clone(), "copy", true)];
+        state.apply_results(vec![row], Instant::now());
+        let expected = Launch {
+            record: None,
+            effective: copy,
+        };
+        assert_eq!(state.submit_row().as_ref(), Some(&expected));
+        assert!(state.open_actions());
+        assert!(matches!(state.menu_enter(), MenuEnter::Run(launch) if launch == expected));
+    }
+
+    #[test]
+    fn a_panel_action_without_a_row_command_runs_without_usage() {
+        let mut state = state();
+        let mut row = item("Info", None, None, None);
+        row.actions = vec![plugin_action("Details", run("details"), "details", false)];
+        state.apply_results(vec![row], Instant::now());
+        assert!(state.submit_row().is_none());
+        assert!(state.open_actions());
+        let MenuEnter::Run(launch) = state.menu_enter() else {
+            panic!("the panel action is executable");
+        };
+        assert_eq!(launch.record, None);
+        assert_eq!(launch.effective, run("details"));
+    }
+
+    #[test]
     fn enter_opens_a_group_and_the_footer_names_it() {
         let uri = "file:///tmp/a.txt";
         let mut state = state();
@@ -896,16 +1057,24 @@ mod tests {
         assert_eq!(state.selected_action().unwrap().title, "Firefox");
 
         match state.menu_enter() {
-            MenuEnter::Run(action) => assert_eq!(action.title, "Firefox"),
+            MenuEnter::Run(launch) => {
+                assert_eq!(launch.record, Some(Action::Open { uri: uri.into() }));
+                assert_eq!(
+                    launch.effective,
+                    Action::OpenWith {
+                        desktop_id: "firefox.desktop".into(),
+                        uri: uri.into(),
+                    }
+                );
+            }
             _ => panic!("a submenu entry runs its command"),
         }
 
         assert!(state.menu_back(), "escape returns to the row's actions");
         assert_eq!(state.menu_title(), Some("a.txt"));
         assert_eq!(state.frame(now).footer.panel_title, Some("a.txt"));
-        assert!(!state.menu_back(), "the root level has nowhere to go");
-
-        state.menu = None;
+        assert!(state.menu_back(), "escape closes the root panel");
+        assert!(!state.menu_back(), "no panel remains");
         assert_eq!(state.frame(now).footer.panel_title, None);
     }
 
@@ -978,5 +1147,67 @@ mod tests {
             Some("Firefox"),
             "the footer still names what Enter runs"
         );
+    }
+
+    #[test]
+    fn an_identical_streaming_final_resumes_the_submenu_unless_the_panel_was_closed() {
+        let now = Instant::now();
+        let uri = "file:///tmp/a.txt";
+        let rows = |default| {
+            let mut chosen = open_with("Firefox", "firefox.desktop", uri);
+            chosen.default = default;
+            let group = submenu(
+                "Open with",
+                vec![open_with("Editor", "editor.desktop", uri), chosen],
+            );
+            vec![
+                item("other", None, Some(run("other")), None),
+                file_row(uri, vec![group]),
+            ]
+        };
+
+        for closed in [false, true] {
+            let mut state = state();
+            state.apply_results(rows(false), now);
+            state.cursor.selected = 1;
+            assert!(state.open_actions());
+            assert!(matches!(state.menu_enter(), MenuEnter::Opened));
+            state.menu_select(1);
+            let chosen = state.selected_action().unwrap();
+            state.query = "file".into();
+            assert_eq!(
+                state.query_sent(QueryChange::RefreshPanel(&chosen), 17, now),
+                QueryUpdate::Started
+            );
+
+            if closed {
+                assert!(state.close_actions());
+            }
+            let payload = || SearchResults {
+                search_id: 17,
+                items: rows(true),
+            };
+            assert_eq!(
+                state.receive_results(payload(), false, now),
+                ResultUpdate::Applied
+            );
+            assert!(state.menu.is_none());
+            let installed = state.rows.as_ptr();
+            assert_eq!(
+                state.receive_results(payload(), true, now),
+                ResultUpdate::Applied
+            );
+            assert_eq!(state.rows.as_ptr(), installed);
+
+            if closed {
+                assert!(state.menu.is_none());
+            } else {
+                let menu = state.menu.as_ref().expect("the submenu resumes");
+                assert_eq!(menu.title(), Some("Open with"));
+                assert_eq!(menu.cursor().selected, 1);
+                assert!(menu.actions()[1].default);
+                assert_eq!(state.cursor.selected, 1);
+            }
+        }
     }
 }

@@ -18,6 +18,7 @@ const WHEEL_ROW_PX: f32 = geom::ROW_H;
 impl Shell {
     fn key(&mut self, event: &KeyEvent, now: Instant) {
         let control = self.modifiers.ctrl;
+        let selection = (self.app.caret, self.app.anchor);
         // Shift extends a selection instead of collapsing it, and opens the
         // action panel on Enter.
         let shift = self.modifiers.shift;
@@ -32,6 +33,9 @@ impl Shell {
                 }
                 Keysym::a => {
                     self.app.select_all();
+                    if selection != (self.app.caret, self.app.anchor) {
+                        self.ime_field_edited();
+                    }
                     self.redraw();
                     return;
                 }
@@ -44,6 +48,7 @@ impl Shell {
                 Keysym::x => {
                     if self.copy_selection() {
                         self.app.delete_selection();
+                        self.ime_field_edited();
                         self.redraw();
                         self.query_changed();
                     }
@@ -61,8 +66,6 @@ impl Shell {
                     // Escape leaves one submenu at a time, and the panel at the top.
                     if self.app.menu_back() {
                         self.retarget_panel(now);
-                    } else {
-                        self.close_panel(now);
                     }
                     return;
                 }
@@ -121,8 +124,8 @@ impl Shell {
             Keysym::Return | Keysym::KP_Enter => {
                 if shift {
                     self.open_panel(now);
-                } else {
-                    self.submit(now);
+                } else if let Some(launch) = self.app.submit_row() {
+                    self.launch_row(launch, now);
                 }
                 return;
             }
@@ -156,16 +159,9 @@ impl Shell {
                     redraw = edited;
                 }
             }
-            Keysym::space => {
-                self.app.insert(" ");
-                edited = true;
-            }
             _ => {
                 redraw = false;
-                if !control
-                    && !self.modifiers.alt
-                    && let Some(text) = event.utf8.as_deref()
-                    && !text.chars().any(char::is_control)
+                if let Some(text) = typed_text(event.keysym, event.utf8.as_deref(), &self.modifiers)
                 {
                     self.app.insert(text);
                     redraw = true;
@@ -175,6 +171,9 @@ impl Shell {
         }
 
         if redraw {
+            if edited || selection != (self.app.caret, self.app.anchor) {
+                self.ime_field_edited();
+            }
             // A key press restarts the caret's flash.
             self.app.caret_visible = true;
             self.app.caret_at = now;
@@ -184,6 +183,16 @@ impl Shell {
             }
         }
     }
+}
+
+fn typed_text<'a>(keysym: Keysym, text: Option<&'a str>, modifiers: &Modifiers) -> Option<&'a str> {
+    if modifiers.ctrl || modifiers.alt {
+        return None;
+    }
+    if keysym == Keysym::space {
+        return Some(" ");
+    }
+    text.filter(|text| !text.chars().any(char::is_control))
 }
 
 impl SeatHandler for Shell {
@@ -202,17 +211,10 @@ impl SeatHandler for Shell {
     ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
-            // The text input is per seat, and it must exist before the layer
-            // surface asks to be `enable()`d.
             if self.ime.is_none()
                 && let Some(manager) = self.ime_manager.as_ref()
             {
                 self.ime = Some(manager.get_text_input(&seat, qh, ime::TextInputData));
-                // A non-resident first show opens before the seat capability is
-                // dispatched, so enable the IME here after `open` missed it.
-                if self.layer.is_some() {
-                    self.enable_ime();
-                }
             }
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
@@ -392,9 +394,9 @@ impl PointerHandler for Shell {
                     );
                     match row {
                         Some(row) => {
-                            self.app.cursor.selected = row;
-                            self.app.contain();
-                            self.submit(now);
+                            if let Some(launch) = self.app.click_row(row) {
+                                self.launch_row(launch, now);
+                            }
                             return;
                         }
                         None if inside_card => {
@@ -436,6 +438,36 @@ impl PointerHandler for Shell {
 
         if redraw {
             self.redraw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_is_text_with_shift_but_without_alt_or_control() {
+        for modifiers in [
+            Modifiers::default(),
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        ] {
+            assert_eq!(typed_text(Keysym::space, None, &modifiers), Some(" "));
+        }
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        ] {
+            assert_eq!(typed_text(Keysym::space, Some(" "), &modifiers), None);
         }
     }
 }

@@ -8,22 +8,72 @@ use wayrun_ui::present::{ROW_RISE, RowMotion};
 
 use super::State;
 
-/// The selected row's commands: what usage records and what Enter runs.
+#[derive(Debug, PartialEq)]
+pub enum ResultUpdate {
+    Ignored,
+    Applied,
+    Submit(Launch),
+}
+
+/// A list or panel launch: what usage records and what actually runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Launch {
-    /// The row's own command, recorded in usage so the counts stay keyed to it.
-    pub target: Action,
-    /// The command Enter runs: the remembered default action when the row has
-    /// one, else `target`.
+    pub record: Option<Action>,
     pub effective: Action,
 }
 
-/// The identity a row keeps across payloads: its command, else its title.
-fn row_identity(item: &ResultItem) -> String {
-    item.on_click
-        .as_ref()
-        .map(|action| action.key())
-        .unwrap_or_else(|| item.title.clone())
+impl Launch {
+    pub(super) fn new(row: &ResultItem, effective: &Action) -> Self {
+        // Only the row's own command counts toward ranking. Copies never count.
+        let record = match effective {
+            Action::Copy { .. } => None,
+            _ => row.on_click.clone(),
+        };
+        Self {
+            record,
+            effective: effective.clone(),
+        }
+    }
+}
+
+/// Shell-local matching across snapshots. Only motion may fall back to a title.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) enum ResultId {
+    Command(String),
+    Title(String),
+}
+
+impl ResultId {
+    pub(super) fn for_panel(row: &ResultItem) -> Option<Self> {
+        row.on_click
+            .as_ref()
+            .map(|action| Self::Command(action.key()))
+    }
+
+    fn for_motion(row: &ResultItem) -> Self {
+        Self::for_panel(row).unwrap_or_else(|| Self::Title(row.title.clone()))
+    }
+
+    /// A duplicate stays ambiguous even if only one occurrence is on screen.
+    fn positions(rows: &[ResultItem]) -> HashMap<Self, Option<usize>> {
+        let mut positions = HashMap::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            positions
+                .entry(Self::for_motion(row))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(index));
+        }
+        positions
+    }
+
+    pub(super) fn unique_panel_index(&self, rows: &[ResultItem]) -> Option<usize> {
+        let mut matches = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| Self::for_panel(row).as_ref() == Some(self));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
 }
 
 /// A blank icon spec means "no icon", so a re-send compares equal.
@@ -38,14 +88,36 @@ fn normalize_icons(items: Vec<ResultItem>) -> Vec<ResultItem> {
 }
 
 impl State {
+    /// Enter waits for the final result, unlike a click on a specific row.
+    pub fn submit_row(&mut self) -> Option<Launch> {
+        if self.preedit_active {
+            return None;
+        }
+        if let Some(search) = &mut self.search {
+            search.held_query = Some(self.query.clone());
+            return None;
+        }
+        self.selected_row()
+    }
+
+    /// A click targets a visible row, never a future search result.
+    pub fn click_row(&mut self, index: usize) -> Option<Launch> {
+        if self.search.is_some() || self.preedit_active || index >= self.rows.len() {
+            return None;
+        }
+        self.cursor.selected = index;
+        self.contain();
+        self.selected_row()
+    }
+
     /// The selected row's launch fields.
-    pub fn selected_row(&self) -> Option<Launch> {
+    fn selected_row(&self) -> Option<Launch> {
         let row = self.rows.get(self.cursor.selected)?;
-        let target = row.on_click.clone()?;
+        let target = row.on_click.as_ref()?;
         let effective = super::menu::default_entry(&row.actions)
-            .and_then(|action| action.action.clone())
-            .unwrap_or_else(|| target.clone());
-        Some(Launch { target, effective })
+            .and_then(|action| action.action.as_ref())
+            .unwrap_or(target);
+        Some(Launch::new(row, effective))
     }
 
     pub fn apply_results(&mut self, items: Vec<ResultItem>, now: Instant) {
@@ -59,43 +131,32 @@ impl State {
         payload: SearchResults<Vec<ResultItem>>,
         final_payload: bool,
         now: Instant,
-    ) -> bool {
-        if self
+    ) -> ResultUpdate {
+        let Some(search) = self
             .search
             .as_ref()
-            .is_none_or(|search| search.id != payload.search_id)
-        {
-            return false;
-        }
-        if final_payload {
-            self.apply_results(payload.items, now);
-        } else {
+            .filter(|search| search.id == payload.search_id)
+        else {
+            return ResultUpdate::Ignored;
+        };
+        if !final_payload {
             self.apply_partial(payload.items, now);
+            return ResultUpdate::Applied;
         }
-        true
-    }
-
-    /// Enter while a search is pending: the rows still answer the previous
-    /// query, so the press waits for the payload instead of launching one.
-    pub fn hold_submit(&mut self) -> bool {
-        if self.search.is_none() {
-            return false;
+        let submit = search.held_query.as_ref() == Some(&self.query);
+        self.apply_results(payload.items, now);
+        if submit && let Some(launch) = self.submit_row() {
+            ResultUpdate::Submit(launch)
+        } else {
+            ResultUpdate::Applied
         }
-        self.submit_held = Some(self.query.clone());
-        true
     }
 
-    /// The held press, released only by the payload for the query it was made
-    /// for; an edit in between has already made it stale.
-    pub fn take_held_submit(&mut self) -> bool {
-        self.submit_held
-            .take()
-            .is_some_and(|query| query == self.query)
-    }
-
-    /// A panel or a dismissal takes the keyboard: no held Enter may still fire.
-    pub fn cancel_held_submit(&mut self) {
-        self.submit_held = None;
+    /// The panel takes the keyboard without cancelling the search.
+    pub(super) fn cancel_held_submit(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.held_query = None;
+        }
     }
 
     /// A streaming search's intermediate payload: the list updates, but the
@@ -105,16 +166,25 @@ impl State {
     }
 
     fn show_results(&mut self, items: Vec<ResultItem>, now: Instant, final_payload: bool) {
-        let items = normalize_icons(items);
-        // A panel action holds its place across the reply it asked for.
+        let rows_changed = self.replace_result_rows(normalize_icons(items), now);
         let resume = if final_payload {
             self.panel_resume.take()
         } else {
             None
         };
+        if let Some((row_key, key)) = resume {
+            self.resume_panel(&row_key, &key);
+        } else if !rows_changed {
+            return;
+        }
+        self.contain();
+        self.retarget_height(now);
+    }
+
+    fn replace_result_rows(&mut self, items: Vec<ResultItem>, now: Instant) -> bool {
         // An identical re-send is dropped so it cannot reset the selection.
         if self.rows == items && !self.rows.is_empty() {
-            return;
+            return false;
         }
 
         // A list appearing from nothing plays the entrance; a refresh swaps its
@@ -124,33 +194,27 @@ impl State {
         // `index` is its screen slot; the old offset is measured from the old one.
         let max_rows = self.layout().max_rows;
         let old_first = self.cursor.first as isize;
-        let old_motion = mem::take(&mut self.row_motion);
-        let old: HashMap<String, usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(index, item)| (row_identity(item), index))
-            .collect();
-        self.row_motion = items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let enter = RowMotion {
-                    offset: ROW_RISE,
-                    alpha: 0.0,
-                    started: now,
+        let old_motion = mem::replace(&mut self.row_motion, vec![None; items.len()]);
+        if entering && !self.presentation.reduce_motion {
+            self.row_motion[..items.len().min(max_rows)].fill(Some(RowMotion {
+                offset: ROW_RISE,
+                alpha: 0.0,
+                started: now,
+            }));
+        } else if !self.presentation.reduce_motion && !items.is_empty() {
+            let old = ResultId::positions(&self.rows);
+            for (id, index) in ResultId::positions(&items) {
+                let Some(index) = index.filter(|&index| index < max_rows) else {
+                    continue;
                 };
-                if index >= max_rows {
-                    return None;
-                }
-                let Some(&previous) = old.get(&row_identity(item)) else {
-                    return entering.then_some(enter);
+                let Some(&Some(previous)) = old.get(&id) else {
+                    continue;
                 };
                 let from_slot = previous as isize - old_first;
                 // Only a row that was on screen slides; one from outside the
                 // window would otherwise fly in from far below the card.
                 if !(0..max_rows as isize).contains(&from_slot) {
-                    return entering.then_some(enter);
+                    continue;
                 }
                 // Start from where the row is drawn, so a payload landing
                 // mid-slide continues the motion instead of snapping back.
@@ -160,15 +224,12 @@ impl State {
                     .flatten()
                     .map_or((1.0, 0.0), |motion| motion.sample(now));
                 let offset = offset + (from_slot as f32 - index as f32) * wayrun_ui::geom::ROW_H;
-                (offset.abs() > 0.5 || alpha < 1.0).then_some(RowMotion {
+                self.row_motion[index] = (offset.abs() > 0.5 || alpha < 1.0).then_some(RowMotion {
                     offset,
                     alpha,
                     started: now,
-                })
-            })
-            .collect();
-        if self.presentation.reduce_motion {
-            self.row_motion.fill(None);
+                });
+            }
         }
         self.rows = items;
 
@@ -176,11 +237,7 @@ impl State {
         // local removal and an identical re-send keep the cursor.
         self.cursor.selected = 0;
         self.menu = None;
-        if let Some((row_key, key)) = resume {
-            self.resume_panel(&row_key, &key);
-        }
-        self.contain();
-        self.retarget_height(now);
+        true
     }
 }
 
@@ -188,9 +245,90 @@ impl State {
 mod tests {
     use super::*;
     use crate::app::test_support::{item, run, state};
+    use crate::app::{QueryChange, QueryUpdate};
     use std::time::Duration;
     use std::time::Instant;
     use wayrun_core::wire::ActionItem;
+
+    #[test]
+    fn a_title_equal_to_a_command_key_is_not_the_same_result() {
+        let command = run("open");
+        let info = item(&command.key(), None, None, None);
+        let row = item("File", None, Some(command), None);
+        assert_ne!(ResultId::for_motion(&info), ResultId::for_motion(&row));
+        assert_eq!(ResultId::for_panel(&info), None);
+    }
+
+    fn reply(id: u64, items: Vec<ResultItem>) -> SearchResults<Vec<ResultItem>> {
+        SearchResults {
+            search_id: id,
+            items,
+        }
+    }
+
+    #[test]
+    fn clicks_on_old_or_partial_rows_do_not_queue_a_launch() {
+        let mut state = state();
+        let now = Instant::now();
+        let rows = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| item(name, None, Some(run(name)), None))
+                .collect()
+        };
+        state.apply_results(rows(&["a1", "a2", "a3"]), now);
+        state.query = "b".into();
+        state.search_sent(1, now);
+        assert!(state.click_row(2).is_none());
+        assert_eq!(state.cursor.selected, 0);
+
+        state.apply_partial(rows(&["b1", "b2"]), now);
+        assert!(state.click_row(1).is_none());
+        assert_eq!(state.cursor.selected, 0);
+        assert_eq!(
+            state.receive_results(reply(1, rows(&["b3"])), true, now),
+            ResultUpdate::Applied
+        );
+    }
+
+    #[test]
+    fn a_pending_click_preserves_a_held_enter() {
+        let mut state = state();
+        let now = Instant::now();
+        state.query = "b".into();
+        state.search_sent(1, now);
+        let rows = vec![item("b", None, Some(run("b")), None)];
+        state.apply_partial(rows.clone(), now);
+        assert!(state.submit_row().is_none());
+        assert!(state.click_row(0).is_none());
+        assert_eq!(
+            state.receive_results(reply(1, rows), true, now),
+            ResultUpdate::Submit(Launch {
+                record: Some(run("b")),
+                effective: run("b")
+            })
+        );
+    }
+
+    #[test]
+    fn only_valid_clicks_outside_preedit_select_and_launch_a_settled_row() {
+        let mut state = state();
+        state.apply_results(
+            vec![
+                item("one", None, Some(run("one")), None),
+                item("two", None, Some(run("two")), None),
+            ],
+            Instant::now(),
+        );
+        assert!(state.click_row(2).is_none());
+        assert_eq!(state.cursor.selected, 0);
+        state.preedit_active = true;
+        assert!(state.click_row(1).is_none());
+        assert_eq!(state.cursor.selected, 0);
+        state.preedit_active = false;
+        assert_eq!(state.click_row(1).unwrap().effective, run("two"));
+        assert_eq!(state.cursor.selected, 1);
+    }
 
     #[test]
     fn enter_waits_for_the_payload_of_the_query_it_was_pressed_for() {
@@ -199,13 +337,15 @@ mod tests {
         state.query = "s rust".to_string();
         assert!(state.search_sent(1, now));
 
-        assert!(state.hold_submit(), "a pending search holds the press");
+        assert!(state.submit_row().is_none());
         state.query.push_str(" async");
-        state.apply_results(vec![item("Search: s rust", None, None, None)], now);
-
-        assert!(
-            !state.take_held_submit(),
-            "the edit made the held query stale"
+        let payload = reply(
+            1,
+            vec![item("Search: s rust", None, Some(run("old")), None)],
+        );
+        assert_eq!(
+            state.receive_results(payload, true, now),
+            ResultUpdate::Applied
         );
     }
 
@@ -215,11 +355,46 @@ mod tests {
         let now = Instant::now();
         state.query = "s rust".to_string();
         assert!(state.search_sent(1, now));
-        assert!(state.hold_submit());
+        assert!(state.submit_row().is_none());
 
-        state.apply_results(vec![item("Search: s rust", None, None, None)], now);
-        assert!(state.take_held_submit(), "the payload releases the press");
-        assert!(!state.take_held_submit(), "a press is released once");
+        let payload = reply(
+            1,
+            vec![item("Search: s rust", None, Some(run("rust")), None)],
+        );
+        assert_eq!(
+            state.receive_results(payload.clone(), true, now),
+            ResultUpdate::Submit(Launch {
+                record: Some(run("rust")),
+                effective: run("rust")
+            })
+        );
+        assert_eq!(
+            state.receive_results(payload, true, now),
+            ResultUpdate::Ignored
+        );
+    }
+
+    #[test]
+    fn a_resend_or_panel_cancels_enter_but_keeps_the_search() {
+        let mut state = state();
+        let now = Instant::now();
+        state.query = "rust".into();
+        state.search_sent(1, now);
+        assert!(state.submit_row().is_none());
+        state.search_sent(2, now);
+        let rows = vec![item("rust", None, Some(run("rust")), None)];
+        assert_eq!(
+            state.receive_results(reply(2, rows.clone()), true, now),
+            ResultUpdate::Applied
+        );
+
+        state.search_sent(3, now);
+        assert!(state.submit_row().is_none());
+        assert!(!state.open_actions(), "this row has no actions");
+        assert_eq!(
+            state.receive_results(reply(3, rows), true, now),
+            ResultUpdate::Applied
+        );
     }
 
     #[test]
@@ -228,17 +403,19 @@ mod tests {
         let now = Instant::now();
         state.query = "s rust".to_string();
         state.search_sent(1, now);
-        state.hold_submit();
+        assert!(state.submit_row().is_none());
         state.search_sent(2, now);
-        assert!(!state.take_held_submit());
-        assert!(state.hold_submit());
+        assert!(state.submit_row().is_none());
 
         for final_payload in [false, true] {
             let payload = SearchResults {
                 search_id: 1,
                 items: vec![item("Old", None, Some(run("old")), None)],
             };
-            assert!(!state.receive_results(payload, final_payload, now));
+            assert_eq!(
+                state.receive_results(payload, final_payload, now),
+                ResultUpdate::Ignored
+            );
             assert!(state.rows.is_empty());
             assert_eq!(state.search_started(), Some(now));
         }
@@ -247,13 +424,23 @@ mod tests {
             search_id: 2,
             items: vec![item("New", None, Some(run("new")), None)],
         };
-        assert!(state.receive_results(payload.clone(), false, now));
+        assert_eq!(
+            state.receive_results(payload.clone(), false, now),
+            ResultUpdate::Applied
+        );
         assert!(state.search_started().is_some());
-        assert!(state.receive_results(payload.clone(), true, now));
-        assert!(state.take_held_submit());
+        assert_eq!(
+            state.receive_results(payload.clone(), true, now),
+            ResultUpdate::Submit(Launch {
+                record: Some(run("new")),
+                effective: run("new")
+            })
+        );
         assert_eq!(state.selected_row().unwrap().effective, run("new"));
-        assert!(!state.receive_results(payload, true, now));
-        assert!(!state.take_held_submit());
+        assert_eq!(
+            state.receive_results(payload, true, now),
+            ResultUpdate::Ignored
+        );
     }
 
     #[test]
@@ -262,13 +449,20 @@ mod tests {
         let now = Instant::now();
         state.query = "query".to_string();
         state.search_sent(1, now);
+        state.apply_partial(vec![item("Old", None, Some(run("old")), None)], now);
+        assert!(state.submit_row().is_none());
         state.query.clear();
-        state.apply_results(Vec::new(), now);
+        assert_eq!(
+            state.query_sent(QueryChange::Edit, 2, now),
+            QueryUpdate::Cleared
+        );
+        assert!(state.rows.is_empty());
+        assert!(state.search_started().is_none());
         let old = SearchResults {
             search_id: 1,
             items: vec![item("Old", None, None, None)],
         };
-        assert!(!state.receive_results(old, true, now));
+        assert_eq!(state.receive_results(old, true, now), ResultUpdate::Ignored);
 
         state.query = "query".to_string();
         state.search_sent(2, now);
@@ -280,15 +474,42 @@ mod tests {
             search_id: 2,
             items: vec![item("Old", None, None, None)],
         };
-        assert!(!state.receive_results(old, true, now));
+        assert_eq!(state.receive_results(old, true, now), ResultUpdate::Ignored);
         assert!(state.rows.is_empty());
         assert!(state.search_started().is_some());
     }
 
     #[test]
-    fn enter_on_a_settled_list_does_not_hold() {
+    fn enter_without_a_selected_row_does_nothing() {
         let mut state = state();
-        assert!(!state.hold_submit());
+        assert!(state.submit_row().is_none());
+    }
+
+    #[test]
+    fn preedit_blocks_both_holding_and_releasing_enter() {
+        let mut state = state();
+        let now = Instant::now();
+        state.query = "rust".into();
+        let rows = vec![item("rust", None, Some(run("rust")), None)];
+        state.apply_results(rows.clone(), now);
+        state.preedit_active = true;
+        assert!(state.submit_row().is_none());
+
+        state.search_sent(1, now);
+        assert!(state.submit_row().is_none());
+        state.preedit_active = false;
+        assert_eq!(
+            state.receive_results(reply(1, rows.clone()), true, now),
+            ResultUpdate::Applied
+        );
+
+        state.search_sent(2, now);
+        assert!(state.submit_row().is_none());
+        state.preedit_active = true;
+        assert_eq!(
+            state.receive_results(reply(2, rows), true, now),
+            ResultUpdate::Applied
+        );
     }
 
     #[test]
@@ -309,12 +530,23 @@ mod tests {
     fn a_second_keystroke_keeps_the_loading_clock() {
         let mut state = state();
         let now = Instant::now();
-        assert!(state.search_sent(1, now));
-        assert!(!state.search_sent(2, now + Duration::from_millis(100)));
+        state.query = "a".into();
+        assert_eq!(
+            state.query_sent(QueryChange::Edit, 1, now),
+            QueryUpdate::Started
+        );
+        state.query.push('b');
+        assert_eq!(
+            state.query_sent(QueryChange::Edit, 2, now + Duration::from_millis(100)),
+            QueryUpdate::Continued
+        );
         assert_eq!(state.search_started(), Some(now));
 
         state.apply_results(Vec::new(), now + Duration::from_millis(200));
-        assert!(state.search_sent(3, now + Duration::from_millis(300)));
+        assert_eq!(
+            state.query_sent(QueryChange::Edit, 3, now + Duration::from_millis(300)),
+            QueryUpdate::Started
+        );
     }
 
     #[test]
@@ -423,6 +655,39 @@ mod tests {
         state.presentation.reduce_motion = true;
         state.apply_results(vec![item("A", None, Some(run("a")), None)], Instant::now());
         assert!(state.row_motion.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn ambiguous_rows_do_not_inherit_motion_from_another_slot() {
+        let now = Instant::now();
+        for command in [None, Some(run("shared"))] {
+            let a = item("same", Some("first"), command.clone(), None);
+            let b = item("same", Some("second"), command, None);
+            let other = item("same", None, Some(run("other")), None);
+            let single = vec![a.clone(), other.clone()];
+            let repeated = vec![other.clone(), a, b];
+            for (old, new) in [(&single, &repeated), (&repeated, &single)] {
+                let mut state = state();
+                state.apply_results(old.clone(), now);
+                state.apply_results(new.clone(), now + Duration::from_millis(300));
+                for (row, motion) in state.rows.iter().zip(&state.row_motion) {
+                    assert_eq!(motion.is_some(), row == &other, "{row:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_offscreen_duplicate_also_prevents_a_slide() {
+        let mut state = state();
+        let now = Instant::now();
+        let row = item("A", None, Some(run("shared")), None);
+        state.apply_results(vec![item("B", None, None, None), row.clone()], now);
+        let mut next = vec![row];
+        next.resize_with(state.layout().max_rows, || item("filler", None, None, None));
+        next.push(item("C", None, Some(run("shared")), None));
+        state.apply_results(next, now + Duration::from_millis(300));
+        assert!(state.row_motion[0].is_none());
     }
 
     #[test]
@@ -542,7 +807,7 @@ mod tests {
         }];
         state.apply_results(vec![row], Instant::now());
 
-        let launch = state.selected_row().unwrap();
+        let launch = state.submit_row().unwrap();
         // what Enter runs
         assert_eq!(
             launch.effective,
@@ -552,10 +817,10 @@ mod tests {
         );
         // what usage records, so the counts stay keyed to the row
         assert_eq!(
-            launch.target,
-            Action::Open {
+            launch.record,
+            Some(Action::Open {
                 uri: uri.to_string()
-            }
+            })
         );
     }
 }
