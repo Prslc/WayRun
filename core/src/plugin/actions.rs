@@ -1,40 +1,32 @@
 use super::Produced;
-use super::registry::{Entry, REGISTRY, ensure_loaded};
+use super::registry::Entry;
 use crate::system::icon::find_icon_spec;
 use crate::wire::{ActionItem, ResultItem};
 use rust_i18n::t;
 use std::collections::HashMap;
 
-/// Attach each row's action panel.
-pub async fn decorate(items: Vec<Produced>) -> Vec<ResultItem> {
-    ensure_loaded().await;
-    // The shared connection stays off the runtime's workers.
-    let defaults = tokio::task::spawn_blocking(crate::system::db::defaults::all)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-
-    // One registry read for the whole list; `Plugin::actions` is synchronous,
-    // so the guard never spans an await.
-    let reg = REGISTRY.read().await;
+/// Attach actions from the same registry snapshot that produced these rows.
+pub(super) fn decorate(
+    entries: &[Entry],
+    items: Vec<Produced>,
+    defaults: &HashMap<String, String>,
+) -> Vec<ResultItem> {
     let mut out = Vec::with_capacity(items.len());
     for Produced { plugin, mut item } in items {
         // A row without a click command gets no panel at all, so it needs no
         // lookup; the rest ask the plugin that produced them.
         let actions = if item.on_click.is_some() {
-            plugin_actions(&reg, &plugin, &item)
+            plugin_actions(entries, &plugin, &item)
         } else {
             Vec::new()
         };
-        attach_actions(&mut item, &defaults, &plugin, actions);
+        attach_actions(&mut item, defaults, &plugin, actions);
         out.push(item);
     }
     out
 }
 
-/// The producer's own commands for one of its rows; a reload between the search
-/// and this pass leaves only the actions the host attached.
+/// The producer's own commands for one of its rows.
 fn plugin_actions(entries: &[Entry], owner: &str, item: &ResultItem) -> Vec<ActionItem> {
     entries
         .iter()
@@ -335,10 +327,14 @@ mod tests {
     }
 
     fn entry(plugin: Box<dyn crate::plugin::Plugin>) -> Entry {
+        use std::sync::Arc;
+
+        use crate::plugin::registry::EntryKind;
+
         Entry {
-            plugin,
+            plugin: Arc::from(plugin),
             keyword: String::new(),
-            external: false,
+            kind: EntryKind::Builtin,
             pending: None,
         }
     }

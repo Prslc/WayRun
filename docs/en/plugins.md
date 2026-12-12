@@ -59,8 +59,9 @@ the query.
 
 A provider that cannot score an item, such as an external host, lists its rows
 instead. They sit below every scored row and fill the remaining slots in the
-provider's own order. In the default chain a keyword-less external host is
-bounded by a quarter-second deadline, so a stalled host never delays the card.
+provider's own order. The default chain searches up to four independent external
+hosts concurrently. They share one 250 ms deadline, including time spent waiting
+for a slot. Plugins served by the same resident process run in entry order.
 
 ## Built-in plugins
 

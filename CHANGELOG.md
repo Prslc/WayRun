@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after startup, reducing background refresh work.
 - File searches pick up files when a previously unreadable folder becomes
   readable again, even if its contents have stayed the same.
+- External plugins in the default search chain now share a 250 ms deadline,
+  so slow plugins cannot add their timeouts together.
 - A remembered default action is scoped to the plugin that produced the row,
   so setting one on a file result no longer changes how another plugin's file
   results open. External hosts' file rows show only the actions the host
