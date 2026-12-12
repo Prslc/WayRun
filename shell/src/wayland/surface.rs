@@ -127,6 +127,7 @@ impl Shell {
         // `app.fractional` is retained (an output property), so the next `open`
         // allocates at the exact ratio. Dropping the layer surface destroys it.
         self.layer = None;
+        self.cursor_icon = None;
         self.configured = false;
         self.frame_pending = false;
         self.needs_present = false;
@@ -186,6 +187,7 @@ impl Shell {
             self.schedule_retry();
             return;
         }
+        self.sync_cursor();
         self.needs_present = false;
         // The fade begins on the first frame that is actually drawn.
         self.app.start_entrance(now);
@@ -345,6 +347,15 @@ impl CompositorHandler for Shell {
         factor: i32,
     ) {
         if self
+            .pointer
+            .as_ref()
+            .is_some_and(|pointer| pointer.surface() == surface)
+        {
+            self.cursor_icon = None;
+            self.sync_cursor();
+            return;
+        }
+        if self
             .layer
             .as_ref()
             .is_none_or(|layer| layer.wl_surface() != surface)
@@ -431,6 +442,7 @@ impl LayerShellHandler for Shell {
             );
         }
         self.app.surface = (width, height);
+        self.app.resync_hover();
         self.configured = true;
         self.blur_sent = None;
         self.needs_full = true;

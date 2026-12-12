@@ -25,7 +25,7 @@ use wayrun_ui::view::{
 use self::menu::PanelKey;
 use self::row::ResultId;
 
-pub use self::cursor::{Cursor, Hover, whole_rows};
+pub use self::cursor::{Cursor, Hover, PointerStyle, whole_rows};
 pub use self::input::{Effect, FieldKey, Input, Navigation};
 pub use self::menu::{Menu, MenuEnter, effective_action};
 pub use self::row::{Launch, ResultUpdate};

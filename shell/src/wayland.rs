@@ -19,13 +19,14 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::seat::keyboard::Modifiers;
+use smithay_client_toolkit::seat::pointer::{CursorIcon, ThemedPointer};
 use smithay_client_toolkit::shell::wlr_layer::{LayerShell, LayerSurface};
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use tiny_skia::Pixmap;
 use wayland_client::globals::GlobalList;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_shm};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_shm};
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
@@ -161,7 +162,8 @@ pub struct Shell {
     /// size); the request is double-buffered state, so it is sent on change only.
     viewport_destination: Option<(u32, u32)>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
+    pointer: Option<ThemedPointer>,
+    cursor_icon: Option<CursorIcon>,
     /// Where the clipboard worker takes a show's read request, and where the
     /// decoded text comes back stamped with that show.
     paste_jobs: mpsc::Sender<u64>,
@@ -269,6 +271,7 @@ impl Shell {
             viewport_destination: None,
             keyboard: None,
             pointer: None,
+            cursor_icon: None,
             paste_jobs,
             paste_generation: 0,
             modifiers: Modifiers::default(),

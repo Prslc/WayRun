@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The launcher restores the system pointer on entry and updates its shape
+  over the search field, clickable results and action menus.
 - Nested plugin actions use the host's scope and accept only absolute icon
   paths. Invalid entries are skipped individually. Each row marks at most
   one executable action as its Enter default.

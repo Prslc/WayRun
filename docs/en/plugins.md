@@ -83,6 +83,10 @@ under `$HOME`; they then keep no cache.
 
 ## Result actions
 
+The pointer changes to a hand over clickable results, actions and groups.
+The search field uses a text cursor. Display-only rows and the loading area
+use the default pointer.
+
 A row can carry secondary commands, shown in the `Shift+Enter` panel. They
 differ by result type:
 

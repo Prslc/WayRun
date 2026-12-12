@@ -1,12 +1,15 @@
 use std::time::Instant;
 
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers};
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::pointer::{
+    CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec,
+};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
-use crate::app::{FieldKey, Input, Navigation};
+use crate::app::{FieldKey, Input, Navigation, PointerStyle};
 use wayrun_ui::geom;
 
 use super::{Shell, ime};
@@ -15,6 +18,33 @@ use super::{Shell, ime};
 const WHEEL_ROW_PX: f32 = geom::ROW_H;
 
 impl Shell {
+    pub(super) fn sync_cursor(&mut self) {
+        let Some(pointer) = self.pointer.as_ref() else {
+            return;
+        };
+        let icon = match self.app.pointer_style() {
+            Some(PointerStyle::Text) => CursorIcon::Text,
+            Some(PointerStyle::Clickable) => CursorIcon::Pointer,
+            Some(PointerStyle::Default) => CursorIcon::Default,
+            None => {
+                self.cursor_icon = None;
+                return;
+            }
+        };
+        if self.cursor_icon == Some(icon) {
+            return;
+        }
+        self.cursor_icon = if pointer.set_cursor(&self.conn, icon).is_ok() {
+            Some(icon)
+        } else if icon != CursorIcon::Default
+            && pointer.set_cursor(&self.conn, CursorIcon::Default).is_ok()
+        {
+            Some(CursorIcon::Default)
+        } else {
+            None
+        };
+    }
+
     fn key(&mut self, event: &KeyEvent, now: Instant) {
         if self.layer.is_none() {
             return;
@@ -86,7 +116,17 @@ impl SeatHandler for Shell {
             }
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
-            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+            let surface = self.compositor_state.create_surface(qh);
+            self.pointer = self
+                .seat_state
+                .get_pointer_with_theme::<Self, ()>(
+                    qh,
+                    &seat,
+                    self.shm.wl_shm(),
+                    surface,
+                    ThemeSpec::default(),
+                )
+                .ok();
         }
     }
 
@@ -102,10 +142,10 @@ impl SeatHandler for Shell {
         {
             keyboard.release();
         }
-        if capability == Capability::Pointer
-            && let Some(pointer) = self.pointer.take()
-        {
-            pointer.release();
+        if capability == Capability::Pointer {
+            self.pointer = None;
+            self.cursor_icon = None;
+            self.handle_input(Input::Leave, Instant::now());
         }
     }
 
@@ -190,24 +230,35 @@ impl PointerHandler for Shell {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _pointer: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        if self
+            .pointer
+            .as_ref()
+            .is_none_or(|current| current.pointer() != pointer)
+        {
+            return;
+        }
         let now = Instant::now();
         for event in events {
-            if self.layer.is_none() {
-                return;
+            if self
+                .layer
+                .as_ref()
+                .is_none_or(|layer| layer.wl_surface() != &event.surface)
+            {
+                continue;
             }
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
             let input = match event.kind {
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                PointerEventKind::Enter { .. } => {
+                    // The compositor needs a fresh request with each enter serial.
+                    self.cursor_icon = None;
                     Input::Hover(x, y)
                 }
+                PointerEventKind::Motion { .. } => Input::Hover(x, y),
                 PointerEventKind::Leave { .. } => Input::Leave,
-                PointerEventKind::Press { button: 0x110, .. } => {
-                    self.handle_input(Input::Click(x, y), now);
-                    return;
-                }
+                PointerEventKind::Press { button: 0x110, .. } => Input::Click(x, y),
                 PointerEventKind::Axis { vertical, .. } => {
                     // A compositor may send both halves of a notch. Count it once.
                     let rows = if vertical.value120 != 0 {
@@ -223,6 +274,8 @@ impl PointerHandler for Shell {
             };
             self.handle_input(input, now);
         }
+        // Crossing the field edge can change the cursor without a redraw.
+        self.sync_cursor();
     }
 }
 
