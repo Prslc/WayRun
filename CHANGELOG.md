@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spends less time waiting for the latest results.
 - An exact `f` or `d` query returns an existing path of the requested type
   without waiting for the file index to load or check directory changes.
+- When the core's input closes, outstanding commands share a five-second
+  shutdown budget instead of each adding its own wait.
+- External plugin replies and streaming updates are matched to their current
+  request. A resident plugin that stalls can be restarted on the next call.
 - A file index refresh in progress respects changes to file exclusions and
   cannot restore the cache after indexing is turned off.
 - File searches reuse the first directory scan when repairing an existing cache
@@ -32,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   readable again, even if its contents have stayed the same.
 - External plugins in the default search chain now share a 250 ms deadline,
   so slow plugins cannot add their timeouts together.
+- Results from an earlier search can no longer replace a newer query's rows
+  or trigger an action when Enter is waiting for the newer results.
 - A remembered default action is scoped to the plugin that produced the row,
   so setting one on a file result no longer changes how another plugin's file
   results open. External hosts' file rows show only the actions the host

@@ -1,4 +1,5 @@
 use anyhow::Result;
+use tokio::time::Instant;
 
 // The launcher's strings, shared with the shell: both crates read the same
 // tables, so one locale covers the core's rows and the shell's own chrome.
@@ -50,7 +51,11 @@ fn prepare() {
 /// `wayrun-core`) calls this and blocks for the process's life.
 pub fn run() -> Result<()> {
     prepare();
-    runtime()?.block_on(session::serve())
+    let runtime = runtime()?;
+    let (result, deadline) = runtime.block_on(session::serve());
+    runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
+    provider::resident::reap_all();
+    Ok(result?)
 }
 
 /// Print the plugin registry for `wayrun plugin list`.

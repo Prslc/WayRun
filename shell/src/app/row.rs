@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::time::Instant;
 
-use wayrun_core::wire::{Action, ResultItem};
+use wayrun_core::wire::{Action, ResultItem, SearchResults};
 
 use wayrun_ui::present::{ROW_RISE, RowMotion};
 
@@ -49,14 +49,36 @@ impl State {
     }
 
     pub fn apply_results(&mut self, items: Vec<ResultItem>, now: Instant) {
-        self.search_started = None;
+        self.search = None;
         self.show_results(items, now, true);
+    }
+
+    /// A notification can already be queued when the next query is sent.
+    pub fn receive_results(
+        &mut self,
+        payload: SearchResults<Vec<ResultItem>>,
+        final_payload: bool,
+        now: Instant,
+    ) -> bool {
+        if self
+            .search
+            .as_ref()
+            .is_none_or(|search| search.id != payload.search_id)
+        {
+            return false;
+        }
+        if final_payload {
+            self.apply_results(payload.items, now);
+        } else {
+            self.apply_partial(payload.items, now);
+        }
+        true
     }
 
     /// Enter while a search is pending: the rows still answer the previous
     /// query, so the press waits for the payload instead of launching one.
     pub fn hold_submit(&mut self) -> bool {
-        if self.search_started.is_none() {
+        if self.search.is_none() {
             return false;
         }
         self.submit_held = Some(self.query.clone());
@@ -175,7 +197,7 @@ mod tests {
         let mut state = state();
         let now = Instant::now();
         state.query = "s rust".to_string();
-        assert!(state.search_sent(now));
+        assert!(state.search_sent(1, now));
 
         assert!(state.hold_submit(), "a pending search holds the press");
         state.query.push_str(" async");
@@ -192,12 +214,75 @@ mod tests {
         let mut state = state();
         let now = Instant::now();
         state.query = "s rust".to_string();
-        assert!(state.search_sent(now));
+        assert!(state.search_sent(1, now));
         assert!(state.hold_submit());
 
         state.apply_results(vec![item("Search: s rust", None, None, None)], now);
         assert!(state.take_held_submit(), "the payload releases the press");
         assert!(!state.take_held_submit(), "a press is released once");
+    }
+
+    #[test]
+    fn queued_results_for_the_same_text_do_not_complete_a_new_search() {
+        let mut state = state();
+        let now = Instant::now();
+        state.query = "s rust".to_string();
+        state.search_sent(1, now);
+        state.hold_submit();
+        state.search_sent(2, now);
+        assert!(!state.take_held_submit());
+        assert!(state.hold_submit());
+
+        for final_payload in [false, true] {
+            let payload = SearchResults {
+                search_id: 1,
+                items: vec![item("Old", None, Some(run("old")), None)],
+            };
+            assert!(!state.receive_results(payload, final_payload, now));
+            assert!(state.rows.is_empty());
+            assert_eq!(state.search_started(), Some(now));
+        }
+
+        let payload = SearchResults {
+            search_id: 2,
+            items: vec![item("New", None, Some(run("new")), None)],
+        };
+        assert!(state.receive_results(payload.clone(), false, now));
+        assert!(state.search_started().is_some());
+        assert!(state.receive_results(payload.clone(), true, now));
+        assert!(state.take_held_submit());
+        assert_eq!(state.selected_row().unwrap().effective, run("new"));
+        assert!(!state.receive_results(payload, true, now));
+        assert!(!state.take_held_submit());
+    }
+
+    #[test]
+    fn clearing_and_reopening_invalidate_the_pending_search() {
+        let mut state = state();
+        let now = Instant::now();
+        state.query = "query".to_string();
+        state.search_sent(1, now);
+        state.query.clear();
+        state.apply_results(Vec::new(), now);
+        let old = SearchResults {
+            search_id: 1,
+            items: vec![item("Old", None, None, None)],
+        };
+        assert!(!state.receive_results(old, true, now));
+
+        state.query = "query".to_string();
+        state.search_sent(2, now);
+        state.hidden();
+        state.shown(now);
+        state.query = "query".to_string();
+        state.search_sent(3, now);
+        let old = SearchResults {
+            search_id: 2,
+            items: vec![item("Old", None, None, None)],
+        };
+        assert!(!state.receive_results(old, true, now));
+        assert!(state.rows.is_empty());
+        assert!(state.search_started().is_some());
     }
 
     #[test]
@@ -211,7 +296,7 @@ mod tests {
         let mut state = state();
         state.query = "query".to_string();
         let now = Instant::now();
-        state.search_started = Some(now);
+        state.search_sent(1, now);
 
         assert!(!state.frame(now + Duration::from_millis(100)).footer.loading);
         assert!(state.frame(now + Duration::from_millis(200)).footer.loading);
@@ -224,12 +309,12 @@ mod tests {
     fn a_second_keystroke_keeps_the_loading_clock() {
         let mut state = state();
         let now = Instant::now();
-        assert!(state.search_sent(now));
-        assert!(!state.search_sent(now + Duration::from_millis(100)));
-        assert_eq!(state.search_started, Some(now));
+        assert!(state.search_sent(1, now));
+        assert!(!state.search_sent(2, now + Duration::from_millis(100)));
+        assert_eq!(state.search_started(), Some(now));
 
         state.apply_results(Vec::new(), now + Duration::from_millis(200));
-        assert!(state.search_sent(now + Duration::from_millis(300)));
+        assert!(state.search_sent(3, now + Duration::from_millis(300)));
     }
 
     #[test]
@@ -237,7 +322,7 @@ mod tests {
         let mut state = state();
         state.query = "query".to_string();
         let now = Instant::now();
-        state.search_started = Some(now);
+        state.search_sent(1, now);
 
         state.apply_partial(vec![item("Files", None, None, None)], now);
         assert!(state.frame(now + Duration::from_millis(200)).footer.loading);
@@ -251,7 +336,7 @@ mod tests {
         let mut state = state();
         state.query = "query".to_string();
         let now = Instant::now();
-        state.search_started = Some(now);
+        state.search_sent(1, now);
         let rows = vec![item("Files", None, None, None)];
 
         state.apply_partial(rows.clone(), now);

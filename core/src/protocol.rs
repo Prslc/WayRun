@@ -2,10 +2,10 @@ use std::io;
 use std::io::Write as _;
 use std::thread;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::system;
-use crate::wire::{ResultItem, ThemeConfig};
+use crate::wire::{ResultItem, SearchResults, ThemeConfig};
 
 /// Serialize `payload` onto the stdout stream owned by [`spawn_writer`].
 pub async fn emit(tx: &mpsc::Sender<String>, payload: &impl serde::Serialize) {
@@ -32,21 +32,42 @@ pub fn theme_notification() -> Notification<ThemeConfig> {
     }
 }
 
-pub fn results_notification(items: &[ResultItem]) -> Notification<&[ResultItem]> {
-    Notification {
-        jsonrpc: "2.0",
-        method: "results",
-        params: items,
-    }
-}
-
-/// A streaming search's intermediate payload: the shell shows the rows but
-/// keeps the search pending until the final `results` arrives.
-pub fn results_partial_notification(items: &[ResultItem]) -> Notification<&[ResultItem]> {
-    Notification {
-        jsonrpc: "2.0",
-        method: "results_partial",
-        params: items,
+pub async fn emit_results(
+    tx: &mpsc::Sender<String>,
+    search_id: Option<u64>,
+    items: &[ResultItem],
+    final_payload: bool,
+) {
+    let method = if final_payload {
+        "results"
+    } else {
+        "results_partial"
+    };
+    // Legacy streaming callers receive an array, while callers that send a
+    // search ID can distinguish replies already queued before a cancellation.
+    match search_id {
+        Some(search_id) => {
+            emit(
+                tx,
+                &Notification {
+                    jsonrpc: "2.0",
+                    method,
+                    params: SearchResults { search_id, items },
+                },
+            )
+            .await;
+        }
+        None => {
+            emit(
+                tx,
+                &Notification {
+                    jsonrpc: "2.0",
+                    method,
+                    params: items,
+                },
+            )
+            .await;
+        }
     }
 }
 
@@ -70,7 +91,8 @@ pub(super) const DRAIN: &str = "\0";
 
 /// Own stdout for the process lifetime: one channel, so no two producers
 /// interleave. A plain thread, because it must outlive the runtime to flush.
-pub(super) fn spawn_writer(mut rx: mpsc::Receiver<String>) -> thread::JoinHandle<()> {
+pub(super) fn spawn_writer(mut rx: mpsc::Receiver<String>) -> oneshot::Receiver<()> {
+    let (done, stopped) = oneshot::channel();
     thread::spawn(move || {
         let mut stdout = io::stdout();
         while let Some(json) = rx.blocking_recv() {
@@ -82,5 +104,7 @@ pub(super) fn spawn_writer(mut rx: mpsc::Receiver<String>) -> thread::JoinHandle
             }
             let _ = stdout.flush();
         }
-    })
+        let _ = done.send(());
+    });
+    stopped
 }

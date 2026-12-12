@@ -19,22 +19,23 @@ impl Shell {
     /// Re-send the current query, leaving a pending panel resume in place.
     fn resend_query(&mut self) {
         let now = Instant::now();
+        let search_id = backend::search(&self.app.query);
         if self.app.query.is_empty() {
             // No query is no result set: the list clears in place.
+            self.app.cancel_held_submit();
             self.app.apply_results(Vec::new(), now);
             self.redraw();
-        } else if self.app.search_sent(now) {
+        } else if self.app.search_sent(search_id, now) {
             let _ = self.loop_handle.insert_source(
                 Timer::from_duration(app::SEARCH_LOADING_DELAY),
                 move |_, _, state: &mut Shell| {
-                    if state.app.search_started == Some(now) {
+                    if state.app.search_started() == Some(now) {
                         state.redraw();
                     }
                     TimeoutAction::Drop
                 },
             );
         }
-        backend::search(&self.app.query);
     }
 
     /// Usage recording first, then exactly one command line to the core.

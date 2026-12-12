@@ -27,6 +27,13 @@ pub const EXIT_DELAY_MS: u64 = 150;
 pub const CARET_BLINK_MS: u64 = 500;
 /// How long a search may run before the footer says it is still working.
 pub const SEARCH_LOADING_DELAY: Duration = Duration::from_millis(150);
+
+struct PendingSearch {
+    id: u64,
+    /// Keystrokes inside one wait share the footer's loading clock.
+    started: Instant,
+}
+
 pub struct State {
     pub query: String,
     /// Caret, as a byte index into `query`, always on a char boundary.
@@ -75,9 +82,7 @@ pub struct State {
     pub preedit_active: bool,
     pub caret_visible: bool,
     pub caret_at: Instant,
-    /// When the pending wait began; keystrokes inside one wait do not move it,
-    /// and the footer says "searching" once it passes `SEARCH_LOADING_DELAY`.
-    pub search_started: Option<Instant>,
+    search: Option<PendingSearch>,
     /// The query Enter was pressed for while its payload was still pending.
     submit_held: Option<String>,
     pub dismiss_at: Option<Instant>,
@@ -111,7 +116,7 @@ impl State {
             preedit_active: false,
             caret_visible: true,
             caret_at: now,
-            search_started: None,
+            search: None,
             submit_held: None,
             dismiss_at: None,
         }
@@ -174,12 +179,18 @@ impl State {
 
     /// Note a sent search: the first of a wait starts the loading clock, and a
     /// later keystroke leaves it alone. Returns whether the clock started.
-    pub fn search_sent(&mut self, now: Instant) -> bool {
-        if self.search_started.is_some() {
-            return false;
-        }
-        self.search_started = Some(now);
-        true
+    pub fn search_sent(&mut self, id: u64, now: Instant) -> bool {
+        let started = self.search_started();
+        self.search = Some(PendingSearch {
+            id,
+            started: started.unwrap_or(now),
+        });
+        self.cancel_held_submit();
+        started.is_none()
+    }
+
+    pub fn search_started(&self) -> Option<Instant> {
+        self.search.as_ref().map(|search| search.started)
     }
 
     pub fn card_height(&self) -> f32 {
@@ -234,14 +245,14 @@ impl State {
         let selected_row = self.rows.get(self.cursor.selected);
         let panel = self.menu.is_some();
         let loading = self
-            .search_started
+            .search_started()
             .is_some_and(|started| now.saturating_duration_since(started) >= SEARCH_LOADING_DELAY);
         let footer = FooterView {
             rows: self.rows.len(),
             action_count: self.menu.as_ref().map_or(0, |menu| menu.actions().len()),
             query_empty: self.query.is_empty(),
             panel,
-            searching: self.search_started.is_some(),
+            searching: self.search.is_some(),
             loading,
             has_actions: selected_row.is_some_and(|row| !row.actions.is_empty()),
             can_default: self.selected_default().is_some(),
@@ -288,7 +299,7 @@ impl State {
         self.menu = None;
         self.hovered = None;
         self.dismiss_at = None;
-        self.search_started = None;
+        self.search = None;
         self.submit_held = None;
         self.presentation.begin_show(now);
         self.presentation.snap_to(self.content_height(), now);
@@ -300,7 +311,7 @@ impl State {
 
     pub fn hidden(&mut self) {
         self.dismiss_at = None;
-        self.search_started = None;
+        self.search = None;
         self.submit_held = None;
         self.menu = None;
         // A reply that arrives while hidden must not resurrect the panel.

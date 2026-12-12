@@ -1,13 +1,18 @@
 use std::collections::HashMap;
 use std::io;
-use std::process;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
+
+use super::host::{self, Frame};
 
 /// A host with no calls for this long is dropped and the next call pays a
 /// fresh spawn; the file index holds its map for the same window.
@@ -22,13 +27,20 @@ struct Slot {
     host: tokio::sync::Mutex<Option<Host>>,
 }
 
-type Partial = Box<dyn FnMut(serde_json::Value) + Send>;
+type Partial = Box<dyn FnMut(Vec<Value>) + Send>;
 
 /// The one exchange in flight: its reply channel and the partial sink the
 /// reader task feeds.
 struct Pending {
-    reply: tokio::sync::oneshot::Sender<serde_json::Value>,
-    partial: Option<Partial>,
+    id: u64,
+    reply: oneshot::Sender<Value>,
+    partial: Partial,
+}
+
+#[derive(Default)]
+struct Reader {
+    pending: Option<Pending>,
+    closed: bool,
 }
 
 struct Host {
@@ -36,7 +48,8 @@ struct Host {
     _child: Child,
     stdin: ChildStdin,
     last_used: Instant,
-    pending: Arc<Mutex<Option<Pending>>>,
+    reader: Arc<Mutex<Reader>>,
+    reader_task: JoinHandle<()>,
 }
 
 static SLOTS: LazyLock<Mutex<HashMap<String, Arc<Slot>>>> =
@@ -44,143 +57,104 @@ static SLOTS: LazyLock<Mutex<HashMap<String, Arc<Slot>>>> =
 
 /// One JSON-RPC round trip against `command`'s resident host, spawned on first
 /// use and restarted after a crash, stall or dropped caller; `None` is no host.
-pub(super) async fn call(
-    command: &str,
-    request: &serde_json::Value,
-    limit: Duration,
-) -> Option<serde_json::Value> {
+pub(super) async fn call(command: &str, request: &Value, limit: Duration) -> Option<Value> {
     call_stream(command, request, limit, |_| {}).await
 }
 
-/// A call that forwards each id-less notification to `partial` while it waits.
 pub(super) async fn call_stream(
     command: &str,
-    request: &serde_json::Value,
+    request: &Value,
     limit: Duration,
-    partial: impl FnMut(serde_json::Value) + Send + 'static,
-) -> Option<serde_json::Value> {
+    partial: impl FnMut(Vec<Value>) + Send + 'static,
+) -> Option<Value> {
+    let id = request.get("id")?.as_u64()?;
+    let deadline = Instant::now() + limit;
     ensure_reaper();
     let slot = slot_for(command);
     let ticket = slot.ticket.fetch_add(1, Ordering::SeqCst) + 1;
     let line = serde_json::to_string(request).ok()?;
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = oneshot::channel();
     let owned = Arc::clone(&slot);
     let command = command.to_string();
     // The exchange runs detached, so a dropped caller (a superseded search) is
     // seen and its host killed instead of leaving an unread reply for the next.
     tokio::spawn(async move {
         let mut tx = tx;
-        let mut guard = owned.host.lock().await;
+        let mut guard = tokio::select! {
+            _ = tx.closed() => return,
+            acquired = timeout_at(deadline, owned.host.lock()) => {
+                let Ok(guard) = acquired else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                guard
+            }
+        };
+        if owned.ticket.load(Ordering::SeqCst) != ticket
+            || tx.is_closed()
+            || Instant::now() >= deadline
+        {
+            let _ = tx.send(None);
+            return;
+        }
         if owned.stale.swap(false, Ordering::SeqCst) {
             *guard = None;
         }
-        if owned.ticket.load(Ordering::SeqCst) != ticket || tx.is_closed() {
-            let _ = tx.send(None);
+        let exchange = async {
+            let host = match guard.as_mut() {
+                Some(host) => host,
+                None => match spawn(&command).await {
+                    Ok(host) => guard.insert(host),
+                    Err(error) => return Outcome::Io(error),
+                },
+            };
+            host.exchange(id, &line, Box::new(partial)).await
+        };
+        let outcome = tokio::select! {
+            _ = tx.closed() => Outcome::CallerGone,
+            outcome = timeout_at(deadline, exchange) => outcome.unwrap_or(Outcome::Timeout),
+        };
+        if let Outcome::Reply(reply) = outcome {
+            if let Some(host) = guard.as_mut() {
+                host.last_used = Instant::now();
+            }
+            let _ = tx.send(Some(reply));
             return;
         }
-        if guard.is_none() {
-            match spawn(&command).await {
-                Ok(host) => *guard = Some(host),
-                Err(_) => {
-                    let _ = tx.send(None);
-                    return;
-                }
-            }
-        }
-        let Some(host) = guard.as_mut() else {
-            let _ = tx.send(None);
-            return;
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        *host
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Pending {
-            reply: reply_tx,
-            partial: Some(Box::new(partial)),
-        });
-        let outcome = match host.send(&line).await {
-            Err(error) => Outcome::Write(error),
-            Ok(()) => {
-                let wait = tokio::time::timeout(limit, reply_rx);
-                tokio::select! {
-                    _ = tx.closed() => Outcome::CallerGone,
-                    out = wait => match out {
-                        Ok(Ok(reply)) => Outcome::Reply(reply),
-                        Ok(Err(_)) => Outcome::HostGone,
-                        Err(_) => Outcome::Timeout,
-                    },
-                }
-            }
-        };
-        if let Some(host) = guard.as_mut() {
-            *host
-                .pending
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = None;
-        }
+        *guard = None;
         match outcome {
-            Outcome::Reply(reply) => {
-                if let Some(host) = guard.as_mut() {
-                    host.last_used = Instant::now();
-                }
-                let _ = tx.send(Some(reply));
-            }
-            Outcome::CallerGone => *guard = None,
+            Outcome::Reply(_) | Outcome::CallerGone => {}
             Outcome::HostGone => {
                 eprintln!("wayrun-core: resident host {command} closed its pipe");
-                *guard = None;
-                let _ = tx.send(None);
             }
-            Outcome::Write(error) => {
+            Outcome::Io(error) if error.kind() != io::ErrorKind::NotFound => {
                 eprintln!("wayrun-core: resident host {command} failed: {error}");
-                *guard = None;
-                let _ = tx.send(None);
             }
+            Outcome::Io(_) => {}
             Outcome::Timeout => {
                 eprintln!(
                     "wayrun-core: resident host {command} overran {}ms and was killed",
                     limit.as_millis()
                 );
-                *guard = None;
-                let _ = tx.send(None);
             }
         }
+        let _ = tx.send(None);
     });
     rx.await.ok().flatten()
 }
 
 enum Outcome {
-    Reply(serde_json::Value),
+    Reply(Value),
     /// The caller dropped its receiver; nobody will read a reply.
     CallerGone,
     /// The reply channel closed: the reader task saw the host's pipe end.
     HostGone,
     Timeout,
-    Write(io::Error),
+    Io(io::Error),
 }
 
 async fn spawn(command: &str) -> io::Result<Host> {
-    let mut tries = 0;
-    let mut child = loop {
-        // A resident host lives in the unit's journal: its warnings are ours.
-        let spawned = Command::new(command)
-            .kill_on_drop(true)
-            .stdin(process::Stdio::piped())
-            .stdout(process::Stdio::piped())
-            .stderr(process::Stdio::inherit())
-            .spawn();
-        match spawned {
-            Ok(child) => break child,
-            // Another thread's fork held a just-written script open until it
-            // exec'd; a brief retry outlasts that window.
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && tries < 3 => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let mut child = host::spawn(command).await?;
     let stdin = child
         .stdin
         .take()
@@ -189,45 +163,78 @@ async fn spawn(command: &str) -> io::Result<Host> {
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("no stdout pipe"))?;
-    let pending: Arc<Mutex<Option<Pending>>> = Arc::new(Mutex::new(None));
-    tokio::spawn(read_lines(
+    let reader = Arc::new(Mutex::new(Reader::default()));
+    let reader_task = tokio::spawn(read_lines(
         BufReader::new(stdout).lines(),
-        Arc::clone(&pending),
+        Arc::clone(&reader),
     ));
     Ok(Host {
         _child: child,
         stdin,
         last_used: Instant::now(),
-        pending,
+        reader,
+        reader_task,
     })
 }
 
-/// The host's stdout, read for the process's life: an id-less line is a
-/// partial for the exchange in flight, a line with an id is its reply.
-async fn read_lines(
-    mut lines: Lines<BufReader<ChildStdout>>,
-    pending: Arc<Mutex<Option<Pending>>>,
-) {
+async fn read_lines(mut lines: Lines<BufReader<ChildStdout>>, reader: Arc<Mutex<Reader>>) {
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        let mut guard = pending.lock().unwrap_or_else(|error| error.into_inner());
-        if value.get("id").is_some() {
-            if let Some(pending) = guard.take() {
-                let _ = pending.reply.send(value);
+        let mut state = reader.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(pending) = state.pending.as_mut() else {
+            continue;
+        };
+        match host::reply_frame(value, pending.id) {
+            Some(Frame::Reply(reply)) => {
+                let pending = state
+                    .pending
+                    .take()
+                    .expect("the frame matched a pending call");
+                let _ = pending.reply.send(reply);
             }
-        } else if let Some(partial) = guard.as_mut().and_then(|pending| pending.partial.as_mut()) {
-            partial(value);
+            Some(Frame::Partial(rows)) => (pending.partial)(rows),
+            None => {}
         }
     }
+    let mut state = reader.lock().unwrap_or_else(|error| error.into_inner());
+    state.closed = true;
+    state.pending = None;
 }
 
 impl Host {
+    async fn exchange(&mut self, id: u64, line: &str, partial: Partial) -> Outcome {
+        let (reply, result) = oneshot::channel();
+        {
+            let mut reader = self
+                .reader
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if reader.closed {
+                return Outcome::HostGone;
+            }
+            reader.pending = Some(Pending { id, reply, partial });
+        }
+        if let Err(error) = self.send(line).await {
+            return Outcome::Io(error);
+        }
+        match result.await {
+            Ok(reply) => Outcome::Reply(reply),
+            Err(_) => Outcome::HostGone,
+        }
+    }
+
     async fn send(&mut self, line: &str) -> io::Result<()> {
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.write_all(b"\n").await?;
         self.stdin.flush().await
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.reader_task.abort();
     }
 }
 
@@ -549,18 +556,93 @@ mod tests {
         let command = script(
             &dir,
             "stream.sh",
-            "#!/bin/sh\nwhile IFS= read -r line; do\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"partial\",\"params\":{\"id\":1,\"rows\":[{\"title\":\"first\"}]}}'\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}'\ndone\n",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    printf '%s\n' '{"jsonrpc":"2.0","result":"old","id":0}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":1}'
+    printf '%s\n' '{"jsonrpc":"2.0","method":"partial","params":{"id":0,"rows":[{"title":"old"}]}}'
+    printf '%s\n' '{"jsonrpc":"2.0","method":"partial","params":{"id":1,"rows":[{"title":"first"}]}}'
+    printf '%s\n' '{"jsonrpc":"2.0","result":null,"id":1}'
+done
+"#,
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let reply = call_stream(&command, &request(), LIMIT, move |value| {
             let _ = tx.try_send(value);
         })
         .await;
-        assert_eq!(reply.unwrap()["result"], "pong");
+        assert!(reply.unwrap().get("result").is_some_and(Value::is_null));
         let partial = rx.try_recv().expect("the partial was forwarded");
-        assert_eq!(partial["params"]["rows"][0]["title"], "first");
+        assert_eq!(partial[0]["title"], "first");
+        assert!(rx.try_recv().is_err());
 
         // The same process answers the next call.
         assert!(call(&command, &request(), LIMIT).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_blocked_stdin_is_replaced_on_timeout_or_cancellation() {
+        let _serial = SERIAL.lock().await;
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let counter = dir.path().join("starts");
+            let command = script(
+                &dir,
+                "blocked.sh",
+                &format!(
+                    r#"#!/bin/sh
+if [ ! -e '{counter}' ]; then
+    echo start >> '{counter}'
+    exec sleep 60
+fi
+echo start >> '{counter}'
+while IFS= read -r line; do
+    printf '%s\n' '{{"jsonrpc":"2.0","result":"pong","id":1}}'
+done
+"#,
+                    counter = counter.display()
+                ),
+            );
+            let stalled = tokio::spawn({
+                let command = command.clone();
+                async move {
+                    let limit = if cancel {
+                        LIMIT
+                    } else {
+                        Duration::from_millis(600)
+                    };
+                    let request = serde_json::json!({
+                        "jsonrpc": "2.0", "method": "search", "id": 1,
+                        "params": { "text": "x".repeat(2 * 1024 * 1024) },
+                    });
+                    call(&command, &request, limit).await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !counter.is_file() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the host starts");
+            if cancel {
+                stalled.abort();
+                assert!(stalled.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), stalled)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_none()
+                );
+            }
+
+            let reply = call(&command, &request(), LIMIT)
+                .await
+                .expect("a fresh host replies");
+            assert_eq!(reply["result"], "pong");
+            assert_eq!(starts(&counter), 2);
+        }
     }
 }

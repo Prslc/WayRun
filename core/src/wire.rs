@@ -161,6 +161,13 @@ pub struct ResultItem {
     pub actions: Vec<ActionItem>,
 }
 
+/// Result notification params for a search that supplied its own `search_id`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SearchResults<T> {
+    pub search_id: u64,
+    pub items: T,
+}
+
 /// The `theme` notification's params. Every role is optional, so a partial
 /// payload still applies; the shell draws only the roles it models.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -1,7 +1,8 @@
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 use crate::plugin::Emit;
 use crate::protocol;
@@ -45,13 +46,18 @@ async fn respond_ok<T: serde::Serialize>(tx: &mpsc::Sender<String>, id: Value, r
     .await;
 }
 
-fn search_text(params: Option<&Value>) -> Result<String, ()> {
+#[derive(Clone, Deserialize)]
+struct SearchQuery {
+    text: String,
+    search_id: Option<u64>,
+}
+
+fn search_query(params: Option<&Value>) -> Result<Option<SearchQuery>, ()> {
     match params {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::Object(map)) => match map.get("text") {
-            Some(Value::String(s)) => Ok(s.clone()),
-            _ => Err(()), // text missing or not a string
-        },
+        None | Some(Value::Null) => Ok(None),
+        Some(params @ Value::Object(_)) => {
+            SearchQuery::deserialize(params).map(Some).map_err(|_| ())
+        }
         _ => Err(()),
     }
 }
@@ -88,7 +94,7 @@ pub async fn handle(
     line: &str,
     tx: &mpsc::Sender<String>,
     search: &Search,
-    pending: &mut Vec<JoinHandle<()>>,
+    pending: &mut JoinSet<()>,
 ) {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         respond(tx, Value::Null, Err(PARSE_ERROR)).await;
@@ -109,13 +115,13 @@ pub async fn handle(
 
     match method {
         "search" => {
-            match search_text(params) {
-                Ok(text) if !text.is_empty() => {
+            match search_query(params) {
+                Ok(Some(query)) if !query.text.is_empty() => {
                     if has_id {
-                        let results = crate::plugin::dispatch(&text, None).await;
+                        let results = crate::plugin::dispatch(&query.text, None).await;
                         respond_ok(tx, id, &results).await;
                     } else {
-                        search.request(&text);
+                        search.request(query);
                     }
                 }
                 // an empty text is not a search; a cleared field cancels the
@@ -156,8 +162,8 @@ pub async fn handle(
             // Executing reaches the session bus and waits on children, so it runs
             // off the read loop; the reply then still lands for a one-shot client.
             let tx = tx.clone();
-            pending.retain(|handle| !handle.is_finished());
-            pending.push(tokio::spawn(async move {
+            while pending.try_join_next().is_some() {}
+            pending.spawn(async move {
                 // A plugin action goes to its host instead of the executor, so
                 // the sandbox that raised the row is the one that commits it.
                 match command {
@@ -182,7 +188,7 @@ pub async fn handle(
                 if has_id {
                     respond(&tx, id, Ok(Value::Null)).await;
                 }
-            }));
+            });
         }
         "default" => {
             // scope is the owning plugin id; a null action_id clears the default
@@ -251,16 +257,16 @@ pub async fn handle(
     }
 }
 
-/// The streaming search's one worker: a new request supersedes the pending one,
-/// aborting its stale dispatch, and a superseded payload is never emitted.
+/// The streaming worker aborts a dispatch superseded by a newer request. The
+/// search ID lets the caller discard results that already left the worker.
 pub struct Search {
-    request: watch::Sender<Option<String>>,
+    request: watch::Sender<Option<SearchQuery>>,
 }
 
 impl Search {
     /// Start the session's worker; it exits when the returned `Search` drops.
     pub fn spawn(tx: mpsc::Sender<String>) -> Self {
-        let (request, rx) = watch::channel(None::<String>);
+        let (request, rx) = watch::channel(None);
         tokio::spawn(run_worker(rx, tx, |query, emit| async move {
             crate::plugin::dispatch(&query, emit).await
         }));
@@ -268,8 +274,8 @@ impl Search {
     }
 
     /// Queue a query, superseding anything pending.
-    pub fn request(&self, query: &str) {
-        self.request.send_replace(Some(query.to_string()));
+    fn request(&self, query: SearchQuery) {
+        self.request.send_replace(Some(query));
     }
 
     /// Drop the pending request, so a payload still in flight is not emitted.
@@ -279,10 +285,9 @@ impl Search {
     }
 }
 
-/// The worker behind [`Search`]: a newer query aborts the dispatch it replaces,
-/// so a slow host is not paid for twice, and only the newest payload streams.
+/// Run one dispatch at a time and forward its snapshots until it is superseded.
 async fn run_worker<F, Fut>(
-    mut rx: watch::Receiver<Option<String>>,
+    mut rx: watch::Receiver<Option<SearchQuery>>,
     tx: mpsc::Sender<String>,
     dispatch: F,
 ) where
@@ -300,35 +305,33 @@ async fn run_worker<F, Fut>(
             let (partial_tx, mut partial_rx) = mpsc::channel(8);
             let dispatch = Arc::clone(&dispatch);
             let mut task = tokio::spawn({
-                let query = query.clone();
+                let query = query.text.clone();
                 async move { dispatch(query, Some(partial_tx)).await }
             });
             loop {
                 tokio::select! {
                     joined = &mut task => {
-                        let Ok(results) = joined else { break 'next };
-                        // A newer request, or a cancel, supersedes this payload;
-                        // nothing from it may land after the change.
-                        if !rx.has_changed().unwrap_or(true) {
-                            // A payload emitted just before the task ended still shows.
-                            while let Ok(rows) = partial_rx.try_recv() {
-                                protocol::emit(
-                                    &tx,
-                                    &protocol::results_partial_notification(&rows),
-                                )
-                                .await;
+                        let results = match joined {
+                            Ok(results) => {
+                                // A payload emitted just before the task ended still shows.
+                                while !rx.has_changed().unwrap_or(true) {
+                                    let Ok(rows) = partial_rx.try_recv() else { break };
+                                    protocol::emit_results(&tx, query.search_id, &rows, false).await;
+                                }
+                                results
                             }
-                            protocol::emit(&tx, &protocol::results_notification(&results)).await;
+                            // A failed dispatch must release the shell's pending search.
+                            Err(_) if query.search_id.is_some() => Vec::new(),
+                            Err(_) => break 'next,
+                        };
+                        if !rx.has_changed().unwrap_or(true) {
+                            protocol::emit_results(&tx, query.search_id, &results, true).await;
                         }
                         break 'next;
                     }
                     Some(rows) = partial_rx.recv() => {
                         if !rx.has_changed().unwrap_or(true) {
-                            protocol::emit(
-                                &tx,
-                                &protocol::results_partial_notification(&rows),
-                            )
-                            .await;
+                            protocol::emit_results(&tx, query.search_id, &rows, false).await;
                         }
                     }
                     changed = rx.changed() => {
@@ -360,11 +363,9 @@ mod tests {
     async fn run(line: &str) -> Vec<String> {
         let (tx, mut rx) = mpsc::channel::<String>(32);
         let search = Search::spawn(tx.clone());
-        let mut pending = Vec::new();
+        let mut pending = JoinSet::new();
         handle(line, &tx, &search, &mut pending).await;
-        for handle in pending {
-            let _ = handle.await;
-        }
+        while pending.join_next().await.is_some() {}
         let mut msgs = Vec::new();
         while let Ok(m) = rx.try_recv() {
             msgs.push(m);
@@ -397,7 +398,7 @@ mod tests {
     async fn an_empty_search_line_cancels_the_pending_search() {
         let (tx, mut rx) = mpsc::channel::<String>(32);
         let search = Search::spawn(tx.clone());
-        let mut pending = Vec::new();
+        let mut pending = JoinSet::new();
         handle(
             r#"{"jsonrpc":"2.0","method":"search","params":{"text":"x"}}"#,
             &tx,
@@ -422,7 +423,7 @@ mod tests {
     #[tokio::test]
     async fn a_partial_payload_streams_before_the_final_one() {
         let (tx, mut out) = mpsc::channel::<String>(8);
-        let (request, rx) = watch::channel(None::<String>);
+        let (request, rx) = watch::channel(None);
         let dispatch = |_query: String, emit: Option<Emit>| async move {
             if let Some(emit) = emit {
                 let rows: Vec<ResultItem> =
@@ -432,7 +433,10 @@ mod tests {
             vec![serde_json::from_value(json!({ "title": "final" })).unwrap()]
         };
         tokio::spawn(run_worker(rx, tx, dispatch));
-        request.send_replace(Some("x".to_string()));
+        request.send_replace(Some(SearchQuery {
+            text: "x".to_string(),
+            search_id: Some(17),
+        }));
 
         let first = tokio::time::timeout(Duration::from_secs(1), out.recv())
             .await
@@ -442,8 +446,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(first.contains("results_partial"), "{first}");
-        assert!(second.contains("results"), "{second}");
+        let first: Value = serde_json::from_str(&first).unwrap();
+        let second: Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(first["method"], "results_partial");
+        assert_eq!(first["params"]["search_id"], 17);
+        assert_eq!(first["params"]["items"][0]["title"], "first");
+        assert_eq!(second["method"], "results");
+        assert_eq!(second["params"]["search_id"], 17);
+        assert_eq!(second["params"]["items"][0]["title"], "final");
     }
 
     #[tokio::test]
@@ -453,7 +463,7 @@ mod tests {
 
         let finished = Arc::new(AtomicBool::new(false));
         let (tx, mut out) = mpsc::channel::<String>(8);
-        let (request, rx) = watch::channel(None::<String>);
+        let (request, rx) = watch::channel(None);
         let dispatch = {
             let finished = Arc::clone(&finished);
             move |query: String, _emit| {
@@ -469,17 +479,48 @@ mod tests {
         };
         tokio::spawn(run_worker(rx, tx, dispatch));
 
-        request.send_replace(Some("slow".to_string()));
+        request.send_replace(Some(SearchQuery {
+            text: "slow".to_string(),
+            search_id: None,
+        }));
         tokio::time::sleep(Duration::from_millis(20)).await;
-        request.send_replace(Some("fast".to_string()));
+        request.send_replace(Some(SearchQuery {
+            text: "fast".to_string(),
+            search_id: None,
+        }));
 
         let line = tokio::time::timeout(Duration::from_secs(1), out.recv())
             .await
             .expect("the newer search answers")
             .expect("the worker is alive");
-        assert!(line.contains("results"), "{line}");
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["method"], "results");
+        assert_eq!(reply["params"], json!([]));
         // the slow dispatch is dropped, so its future never reaches its end
         assert!(!finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_failed_dispatch_finishes_the_identified_search() {
+        let (tx, mut out) = mpsc::channel::<String>(8);
+        let (request, rx) = watch::channel(None);
+        let dispatch = |query: String, _emit: Option<Emit>| async move {
+            assert_ne!(query, "fail");
+            Vec::new()
+        };
+        tokio::spawn(run_worker(rx, tx, dispatch));
+        request.send_replace(Some(SearchQuery {
+            text: "fail".to_string(),
+            search_id: Some(17),
+        }));
+
+        let line = tokio::time::timeout(Duration::from_secs(1), out.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["method"], "results");
+        assert_eq!(reply["params"], json!({ "search_id": 17, "items": [] }));
     }
 
     #[tokio::test]
@@ -574,27 +615,35 @@ mod tests {
     }
 
     #[test]
-    fn search_text_accepts_text_object() {
+    fn search_accepts_text_and_an_optional_search_id() {
         let p: Value = serde_json::from_str(r#"{"text":"firefox"}"#).unwrap();
-        assert_eq!(search_text(Some(&p)).unwrap(), "firefox");
+        let query = search_query(Some(&p)).unwrap().unwrap();
+        assert_eq!(query.text, "firefox");
+        assert_eq!(query.search_id, None);
+
+        let p = json!({"text": "firefox", "search_id": 17});
+        assert_eq!(search_query(Some(&p)).unwrap().unwrap().search_id, Some(17));
     }
 
     #[test]
-    fn search_text_absent_or_null_means_empty() {
-        assert_eq!(search_text(None).unwrap(), "");
-        assert_eq!(search_text(Some(&Value::Null)).unwrap(), "");
+    fn absent_or_null_search_params_mean_no_query() {
+        assert!(search_query(None).unwrap().is_none());
+        assert!(search_query(Some(&Value::Null)).unwrap().is_none());
     }
 
     #[test]
-    fn search_text_rejects_non_text_params() {
+    fn search_rejects_invalid_params() {
         // text must be an object field; bare strings and a `query` alias are rejected
-        assert!(search_text(Some(&Value::String("firefox".into()))).is_err());
-        let empty: Value = serde_json::from_str("{}").unwrap();
-        let query: Value = serde_json::from_str(r#"{"query":"x"}"#).unwrap();
-        let num: Value = serde_json::from_str(r#"{"text":42}"#).unwrap();
-        assert!(search_text(Some(&empty)).is_err());
-        assert!(search_text(Some(&query)).is_err());
-        assert!(search_text(Some(&num)).is_err());
+        for p in [
+            json!("firefox"),
+            json!({}),
+            json!({"query": "x"}),
+            json!({"text": 42}),
+            json!(["x", 17]),
+            json!({"text": "x", "search_id": -1}),
+        ] {
+            assert!(search_query(Some(&p)).is_err(), "{p}");
+        }
     }
 
     #[test]

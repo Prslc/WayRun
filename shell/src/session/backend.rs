@@ -1,20 +1,22 @@
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender as StdSender, channel};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::thread;
 
 use calloop::channel::Sender;
 use serde_json::{Value, json};
-use wayrun_core::wire::{Action, ResultItem, ThemeConfig};
+use wayrun_core::wire::{Action, ResultItem, SearchResults, ThemeConfig};
 
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     Theme(ThemeConfig),
-    Results(Vec<ResultItem>),
-    /// A streaming search's intermediate payload; the search stays pending.
-    ResultsPartial(Vec<ResultItem>),
+    Results {
+        payload: SearchResults<Vec<ResultItem>>,
+        final_payload: bool,
+    },
     /// A background image fetch wrote its file; the cached miss must be dropped.
     ImageReady(String),
     /// The core's stdout closed: nothing can be searched or launched anymore.
@@ -39,8 +41,11 @@ fn notify(method: &str, params: Value) {
 }
 
 /// One query change: a streaming search notification.
-pub fn search(text: &str) {
-    notify("search", json!({ "text": text }));
+pub fn search(text: &str) -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let search_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    notify("search", json!({ "text": text, "search_id": search_id }));
+    search_id
 }
 
 /// The launcher was dismissed: the core drops any search still in flight.
@@ -140,9 +145,9 @@ fn drain(mut stdin: ChildStdin, receiver: mpsc::Receiver<String>) {
 #[serde(tag = "method", content = "params", rename_all = "lowercase")]
 enum Notification {
     Theme(ThemeConfig),
-    Results(Vec<ResultItem>),
+    Results(SearchResults<Vec<ResultItem>>),
     #[serde(rename = "results_partial")]
-    ResultsPartial(Vec<ResultItem>),
+    ResultsPartial(SearchResults<Vec<ResultItem>>),
     #[serde(rename = "image_ready")]
     ImageReady(ImageReady),
 }
@@ -158,8 +163,14 @@ fn parse(line: &str) -> Option<BackendEvent> {
     let notification = serde_json::from_str::<Notification>(line.trim()).ok()?;
     Some(match notification {
         Notification::Theme(config) => BackendEvent::Theme(config),
-        Notification::Results(items) => BackendEvent::Results(items),
-        Notification::ResultsPartial(items) => BackendEvent::ResultsPartial(items),
+        Notification::Results(payload) => BackendEvent::Results {
+            payload,
+            final_payload: true,
+        },
+        Notification::ResultsPartial(payload) => BackendEvent::Results {
+            payload,
+            final_payload: false,
+        },
         Notification::ImageReady(ready) => BackendEvent::ImageReady(ready.path),
     })
 }
@@ -174,18 +185,27 @@ mod tests {
             parse(r##"{"jsonrpc":"2.0","method":"theme","params":{"primary":"#fff"}}"##).unwrap();
         assert!(matches!(theme, BackendEvent::Theme(_)));
 
-        let results =
-            parse(r#"{"jsonrpc":"2.0","method":"results","params":[{"title":"a"}]}"#).unwrap();
+        let results = parse(r#"{"jsonrpc":"2.0","method":"results","params":{"search_id":7,"items":[{"title":"a"}]}}"#).unwrap();
         match results {
-            BackendEvent::Results(items) => assert_eq!(items[0].title, "a"),
+            BackendEvent::Results {
+                payload,
+                final_payload: true,
+            } => {
+                assert_eq!(payload.search_id, 7);
+                assert_eq!(payload.items[0].title, "a");
+            }
             other => panic!("expected results, got {other:?}"),
         }
 
-        let partial =
-            parse(r#"{"jsonrpc":"2.0","method":"results_partial","params":[{"title":"b"}]}"#)
-                .unwrap();
+        let partial = parse(r#"{"jsonrpc":"2.0","method":"results_partial","params":{"search_id":7,"items":[{"title":"b"}]}}"#).unwrap();
         match partial {
-            BackendEvent::ResultsPartial(items) => assert_eq!(items[0].title, "b"),
+            BackendEvent::Results {
+                payload,
+                final_payload: false,
+            } => {
+                assert_eq!(payload.search_id, 7);
+                assert_eq!(payload.items[0].title, "b");
+            }
             other => panic!("expected results_partial, got {other:?}"),
         }
 
@@ -202,9 +222,10 @@ mod tests {
     fn present_nulls_do_not_reject_the_payload() {
         // Help rows carry `on_click: null`; a present `null` must not fail the
         // whole `Vec`.
-        let line = r#"{"jsonrpc":"2.0","method":"results","params":[{"title":"Calculator","summary":"* (default)","on_click":null,"icon":null}]}"#;
+        let line = r#"{"jsonrpc":"2.0","method":"results","params":{"search_id":1,"items":[{"title":"Calculator","summary":"* (default)","on_click":null,"icon":null}]}}"#;
         match parse(line).unwrap() {
-            BackendEvent::Results(items) => {
+            BackendEvent::Results { payload, .. } => {
+                let items = payload.items;
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].title, "Calculator");
                 assert_eq!(items[0].on_click, None);
@@ -220,5 +241,8 @@ mod tests {
         assert!(parse("not json").is_none());
         assert!(parse(r#"{"jsonrpc":"2.0","method":"unknown","params":[]}"#).is_none());
         assert!(parse(r#"{"jsonrpc":"2.0","id":999,"result":"/x.svg"}"#).is_none());
+        assert!(
+            parse(r#"{"jsonrpc":"2.0","method":"results","params":[{"title":"old"}]}"#).is_none()
+        );
     }
 }

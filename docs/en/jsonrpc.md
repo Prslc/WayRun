@@ -32,6 +32,10 @@ A request without an `id` is a notification: side effect only, no response.
 Unknown methods return `-32601`, malformed requests `-32600`, bad params
 `-32602`, and a non-JSON line `-32700`.
 
+After stdin closes, outstanding `command` calls share five seconds to finish.
+The core cancels the remaining calls and gives queued output up to 250 ms more
+to flush. Applications already launched can keep running after the core exits.
+
 ## Notifications
 
 The core also pushes JSON-RPC notifications, which carry no `id`:
@@ -47,6 +51,12 @@ The core also pushes JSON-RPC notifications, which carry no `id`:
 search, then answers with a `results` notification. A streaming host may emit
 `results_partial` notifications before that final payload. Sent **with** an
 `id`, `search` answers synchronously with the array, for one-shot clients.
+
+A streaming caller may include `search_id` as an unsigned 64-bit integer in
+the search params. Both result notifications then carry
+`{"search_id":17,"items":[…]}` as their params, with the caller's ID echoed
+back. A caller can use a new ID for each search and ignore queued results for
+earlier searches. Omitting `search_id` keeps the array form shown above.
 
 ## Actions
 
@@ -189,10 +199,10 @@ params. A host may then send any number of notifications before its reply:
 ```
 
 `rows` is a result-item array with the same schema as the reply, and `id` is the
-request's own id. Each notification replaces the rows on screen. The final reply
-is authoritative and ends the search. A host that does not stream omits the
-notifications. An older core never sends `stream`, so a host treats the absent
-flag as "answer once".
+request's own id. The core checks `jsonrpc`, the request id and the message shape
+for every host response. Each valid notification replaces the rows on screen.
+The final reply is authoritative and ends the search. An older core never sends
+`stream`, so a host treats the absent flag as "answer once".
 
 ## Result items
 

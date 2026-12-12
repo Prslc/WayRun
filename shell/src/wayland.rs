@@ -38,7 +38,7 @@ use crate::app::{self, State as Launcher};
 use crate::session::backend::BackendEvent;
 use crate::session::ipc;
 use crate::wayland::ime::Pending;
-use wayrun_core::wire::{IconShape, ResultItem};
+use wayrun_core::wire::{IconShape, ResultItem, SearchResults};
 use wayrun_ui::config::{AppearanceConfig, Mode};
 use wayrun_ui::icons::{IconCache, IconKey};
 use wayrun_ui::markdown::MarkdownCache;
@@ -318,8 +318,14 @@ impl Shell {
                     Mode::from_wire(config.mode.as_deref()),
                 );
             }
-            BackendEvent::Results(items) => self.on_results(items, true),
-            BackendEvent::ResultsPartial(items) => self.on_results(items, false),
+            BackendEvent::Results {
+                payload,
+                final_payload,
+            } => {
+                if !self.on_results(payload, final_payload) {
+                    return;
+                }
+            }
             BackendEvent::ImageReady(path) => {
                 self.icons.forget(&path);
                 self.redraw();
@@ -333,20 +339,13 @@ impl Shell {
     }
 
     /// A payload from the core; `final_payload` says whether the search ended.
-    fn on_results(&mut self, items: Vec<ResultItem>, final_payload: bool) {
-        // A payload landing after a dismissal or a clear must not repopulate
-        // rows the shell already dropped.
-        if self.layer.is_none() || self.app.query.is_empty() {
-            return;
-        }
+    fn on_results(&mut self, payload: SearchResults<Vec<ResultItem>>, final_payload: bool) -> bool {
         let now = Instant::now();
-        if final_payload {
-            self.app.apply_results(items, now);
-            if self.app.take_held_submit() {
-                self.submit(now);
-            }
-        } else {
-            self.app.apply_partial(items, now);
+        if self.layer.is_none() || !self.app.receive_results(payload, final_payload, now) {
+            return false;
+        }
+        if final_payload && self.app.take_held_submit() {
+            self.submit(now);
         }
         let font = &self.app.presentation.appearance.font;
         let scale = self.app.scale_factor();
@@ -370,6 +369,7 @@ impl Shell {
                 }
             }
         }
+        true
     }
 
     /// A decoded icon came back from the worker: store it and repaint, so a row
