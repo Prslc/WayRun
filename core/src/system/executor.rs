@@ -78,16 +78,18 @@ fn scoped(program: &str, args: &[String]) -> process::Command {
 
 /// Spawn detached; a task waits the child, so the runtime reaps it — dropping
 /// the handle alone would leave a finished app as a zombie.
-fn spawn_detached(mut command: process::Command) {
+fn spawn_detached(mut command: process::Command) -> bool {
     // A detached child must not inherit the core's JSON-RPC pipes.
     command
         .stdin(process::Stdio::null())
         .stdout(process::Stdio::null());
-    if let Ok(mut child) = tokio::process::Command::from(command).spawn() {
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-    }
+    let Ok(mut child) = tokio::process::Command::from(command).spawn() else {
+        return false;
+    };
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    true
 }
 
 /// The scoped `gio <verb> <arg>` line, or `None` without transient scopes or the
@@ -97,22 +99,16 @@ fn gio_line(scope: bool, gio: bool, verb: &str, arg: &str) -> Option<process::Co
 }
 
 /// [`gio_line`] with the probes' verdicts; spawns the lookup when it can.
-fn spawn_gio_scoped(verb: &str, arg: &str) -> bool {
-    match gio_line(scope_available(), program_on_path("gio"), verb, arg) {
-        Some(command) => {
-            spawn_detached(command);
-            true
-        }
-        None => false,
-    }
+fn spawn_gio_scoped(verb: &str, arg: &str) -> Option<bool> {
+    gio_line(scope_available(), program_on_path("gio"), verb, arg).map(spawn_detached)
 }
 
 /// Run a shell command detached from the backend (system commands, …). Shell is
 /// intended here: the line is the caller's, field codes and all.
-pub fn execute_command(cmd: &str) {
+pub fn execute_command(cmd: &str) -> bool {
     let args = vec!["-c".to_string(), detached_line(cmd)];
     // stdin/stdout are detached by `spawn_detached`; stderr stays on the journal.
-    spawn_detached(scoped("sh", &args));
+    spawn_detached(scoped("sh", &args))
 }
 
 /// The shell line that runs `cmd` and lets the launcher return: detached from
@@ -149,25 +145,25 @@ fn shell_quote(token: &str) -> String {
 
 /// Run an argv detached, no shell: a `.desktop` `Exec=` already is argv, and
 /// `sh -c` would make a `;` or `$` inside an argument syntax again.
-pub fn execute_argv(argv: &[String], dir: Option<&Path>) {
-    spawn_argv(argv, dir);
+pub fn execute_argv(argv: &[String], dir: Option<&Path>) -> bool {
+    spawn_argv(argv, dir)
 }
 
 /// Launch an app by desktop id via GLib's `GAppInfo`, honoring Exec quoting,
 /// field codes, env and `DBusActivatable`; a no-op when the id is unknown.
-pub fn launch_app(desktop_id: &str) {
+pub fn launch_app(desktop_id: &str) -> bool {
     if let Some(path) = crate::system::desktop_action::find(desktop_id)
-        && spawn_gio_scoped("launch", &path.to_string_lossy())
+        && let Some(started) = spawn_gio_scoped("launch", &path.to_string_lossy())
     {
-        return;
+        return started;
     }
     let context = launch_context();
     for app in gio::AppInfo::all() {
         if app.id().as_deref() == Some(desktop_id) {
-            let _ = app.launch(&[], Some(&context));
-            return;
+            return app.launch(&[], Some(&context)).is_ok();
         }
     }
+    false
 }
 
 /// A launch context that hands the app the session's LANGUAGE, not the UI pin.
@@ -183,37 +179,38 @@ pub(crate) fn launch_context() -> gio::AppLaunchContext {
 
 /// Open a URI with the default handler via `GLib`. `xdg-open` would drop
 /// `Terminal=true` outside a Flatpak/Snap sandbox.
-pub fn open_uri(uri: &str) {
-    if spawn_gio_scoped("open", uri) {
-        return;
+pub fn open_uri(uri: &str) -> bool {
+    if let Some(started) = spawn_gio_scoped("open", uri) {
+        return started;
     }
-    let _ = gio::AppInfo::launch_default_for_uri(uri, Some(&launch_context()));
+    gio::AppInfo::launch_default_for_uri(uri, Some(&launch_context())).is_ok()
 }
 
 /// Open `uri` with one named handler; a handler that vanished since the panel
 /// was built runs nothing.
-pub fn open_with(desktop_id: &str, uri: &str) {
+pub fn open_with(desktop_id: &str, uri: &str) -> bool {
     let context = launch_context();
     for app in gio::AppInfo::all() {
         if app.id().as_deref() == Some(desktop_id) {
-            let _ = app.launch_uris(&[uri], Some(&context));
-            return;
+            return app.launch_uris(&[uri], Some(&context)).is_ok();
         }
     }
+    false
 }
 
 /// Show a file in the file manager: `org.freedesktop.FileManager1.ShowItems`
 /// selects it, else fall back to opening the containing directory.
-pub fn reveal(uri: &str) {
+pub fn reveal(uri: &str) -> bool {
     if reveal_via_file_manager(uri) {
-        return;
+        return true;
     }
     if let Some(parent) = gio::File::for_uri(uri)
         .path()
         .and_then(|path| path.parent().map(ToOwned::to_owned))
     {
-        open_uri(&gio::File::for_path(parent).uri());
+        return open_uri(&gio::File::for_path(parent).uri());
     }
+    false
 }
 
 fn reveal_via_file_manager(uri: &str) -> bool {
@@ -240,9 +237,9 @@ fn reveal_via_file_manager(uri: &str) -> bool {
 }
 
 /// Spawn an argv detached in its own session, stdio discarded.
-fn spawn_argv(argv: &[String], dir: Option<&Path>) {
+fn spawn_argv(argv: &[String], dir: Option<&Path>) -> bool {
     if argv.is_empty() {
-        return;
+        return false;
     }
     let mut command = scoped("setsid", argv);
     command
@@ -252,7 +249,7 @@ fn spawn_argv(argv: &[String], dir: Option<&Path>) {
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
-    spawn_detached(command);
+    spawn_detached(command)
 }
 
 /// Whether a bare program name resolves to an executable on `PATH`.
@@ -261,8 +258,8 @@ fn program_on_path(name: &str) -> bool {
     crate::system::fs::which_in(path, name).is_some()
 }
 
-/// Run one row or panel command; the single dispatch behind the `command` RPC.
-pub fn execute(command: &crate::wire::Action) {
+/// A detached launch can only confirm the handoff to the system helper.
+pub fn execute(command: &crate::wire::Action) -> bool {
     use crate::wire::Action;
     match command {
         Action::Run { cmd } => execute_command(cmd),
@@ -273,37 +270,33 @@ pub fn execute(command: &crate::wire::Action) {
         Action::DesktopAction {
             desktop_id,
             action_id,
-        } => {
-            crate::system::desktop_action::launch(desktop_id, action_id);
-        }
-
+        } => crate::system::desktop_action::launch(desktop_id, action_id),
         Action::Reveal { uri } => reveal(uri),
         Action::Terminal { uri } => open_terminal(uri),
         Action::Open { uri } => open_uri(uri),
         Action::OpenWith { desktop_id, uri } => open_with(desktop_id, uri),
         // The RPC layer hands this one to the plugin's host; nothing runs here.
-        Action::Plugin { .. } => {}
+        Action::Plugin { .. } => false,
     }
 }
 
-/// Write text to the Wayland clipboard via `wl-copy`, no shell. A missing
-/// `wl-copy` is a no-op.
-pub fn copy_text(text: &str) {
+/// Confirm both the input write and the clipboard helper's exit status.
+pub fn copy_text(text: &str) -> bool {
     let mut command = process::Command::new("wl-copy");
     command
         .stdin(process::Stdio::piped())
         .stdout(process::Stdio::null())
         .stderr(process::Stdio::null());
     restore_signals(&mut command);
-    let Some(mut child) = command.spawn().ok() else {
-        return;
+    let Ok(mut child) = command.spawn() else {
+        return false;
     };
-    if let Some(stdin) = child.stdin.as_mut() {
-        use std::io::Write;
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    drop(child.stdin.take());
-    let _ = wait_within(&mut child, DEADLINE);
+    use std::io::Write;
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    wait_within(&mut child, DEADLINE) && written
 }
 
 #[cfg(test)]

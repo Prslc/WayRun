@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use calloop::timer::{TimeoutAction, Timer};
 
@@ -42,24 +42,9 @@ impl Shell {
         if let Some(target) = &launch.record {
             self.backend.record(target);
         }
-        self.backend.command(&launch.effective);
-        self.schedule_dismiss(now);
-    }
-
-    /// The surface outlives a launch by `EXIT_DELAY_MS`. Without it a non-resident
-    /// run can exit before the queued verb reaches the writer thread.
-    fn schedule_dismiss(&mut self, now: Instant) {
-        let at = now + Duration::from_millis(app::EXIT_DELAY_MS);
-        self.app.dismiss_at = Some(at);
-        let _ = self.loop_handle.insert_source(
-            Timer::from_duration(Duration::from_millis(app::EXIT_DELAY_MS)),
-            |deadline, _, state: &mut Shell| {
-                if state.app.dismiss_at.is_some_and(|at| deadline >= at) {
-                    state.dismiss(deadline);
-                }
-                TimeoutAction::Drop
-            },
-        );
+        if self.backend.command(&launch.effective, now) {
+            self.dismiss(now);
+        }
     }
 
     pub(super) fn open_panel(&mut self, now: Instant) {
@@ -113,7 +98,6 @@ impl Shell {
         };
 
         let text = self.app.query[start..end].to_string();
-        self.backend.command(&Action::Copy { text });
-        true
+        self.backend.command(&Action::Copy { text }, Instant::now())
     }
 }

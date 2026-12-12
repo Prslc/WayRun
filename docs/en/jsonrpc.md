@@ -22,7 +22,7 @@ error.
 | `search` | `{"text"}` | array of result items; sent as a notification, streams a `results` notification |
 | `dismiss` | — | `null` (the launcher closed: drops any search still in flight) |
 | `record` | `{"on_click": Action}` | `null` (bumps that command's usage count; a `copy` command is not recorded) |
-| `command` | an [`Action`](#actions) object | `null` (runs one row or panel command) |
+| `command` | an [`Action`](#actions) object | `null` on success, error `-32000` on a reported execution failure |
 | `default` | `{"scope","action_id"}` | `null` (remembers the default Enter action for a plugin; a null `action_id` clears it) |
 | `list_plugins` | — | plugin metadata; see [schema](#plugin-metadata-list-plugins) |
 | `theme` | — | theme colors |
@@ -31,6 +31,15 @@ error.
 A request without an `id` is a notification: side effect only, no response.
 Unknown methods return `-32601`, malformed requests `-32600`, bad params
 `-32602`, and a non-JSON line `-32700`.
+
+For a `command` with an `id`, the core replies with that ID after the handler
+returns. A detached launch confirms handoff to the system helper. The launched
+application can still fail later. A plugin action waits for the host's reply.
+
+The launcher hides as soon as a launch is queued. A non-resident launcher
+keeps processing replies for up to six seconds from each command's submission.
+If the reply is lost, the outcome is unknown and the launcher skips retries
+to avoid executing the action twice.
 
 After stdin closes, outstanding `command` calls share five seconds to finish.
 The core cancels the remaining calls and gives queued output up to 250 ms more
@@ -185,9 +194,9 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"command","params":{"plugin":"todo","ac
 
 The action name and payload are the plugin's own. The core routes them and runs
 the handler in the plugin's scope, so a Lua script's `fs.write`, `env` and
-`exec` work as they do in a search. The launcher is already dismissing when the
-command runs, so a failure reaches the journal, not the list; the reply itself
-is ignored.
+`exec` work as they do in a search. The core waits for the host's reply. A host
+error or a missing reply is logged and produces error `-32000` for a launcher
+request with an ID. The launcher tracks the reply after hiding the window.
 
 ## Streaming searches
 

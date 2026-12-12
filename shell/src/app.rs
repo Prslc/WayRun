@@ -23,8 +23,6 @@ pub use self::cursor::{Cursor, Hover, whole_rows};
 pub use self::menu::{Menu, MenuEnter, effective_action};
 pub use self::row::{Launch, ResultUpdate};
 
-/// Launch dismissals wait this long before the surface goes away.
-pub const EXIT_DELAY_MS: u64 = 150;
 /// The field's caret blink interval.
 pub const CARET_BLINK_MS: u64 = 500;
 /// How long a search may run before the footer says it is still working.
@@ -99,7 +97,6 @@ pub struct State {
     pub caret_visible: bool,
     pub caret_at: Instant,
     search: Option<PendingSearch>,
-    pub dismiss_at: Option<Instant>,
 }
 
 impl State {
@@ -131,7 +128,6 @@ impl State {
             caret_visible: true,
             caret_at: now,
             search: None,
-            dismiss_at: None,
         }
     }
 
@@ -333,7 +329,6 @@ impl State {
         self.cursor.selected = 0;
         self.menu = None;
         self.hovered = None;
-        self.dismiss_at = None;
         self.search = None;
         self.presentation.begin_show(now);
         self.presentation.snap_to(self.content_height(), now);
@@ -344,7 +339,6 @@ impl State {
     }
 
     pub fn hidden(&mut self) {
-        self.dismiss_at = None;
         self.search = None;
         self.menu = None;
         // A reply that arrives while hidden must not resurrect the panel.

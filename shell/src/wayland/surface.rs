@@ -34,6 +34,7 @@ impl Shell {
             return;
         }
 
+        self.backend.opened();
         let surface = self.compositor_state.create_surface(&self.qh);
         // KWin's input-method panel sits in the topmost layer, so an Overlay
         // surface would cover its candidate window; KWin gets one layer lower.
@@ -146,7 +147,6 @@ impl Shell {
         self.icons.clear();
         self.text.clear_cache();
         self.markdown.clear();
-        // The dismissal cancels the core's pending search and reaps the warm hosts.
         self.backend.dismiss();
         self.app.hidden();
         ipc::VISIBLE.store(false, Ordering::Relaxed);

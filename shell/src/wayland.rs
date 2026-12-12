@@ -6,6 +6,7 @@ mod surface;
 
 use std::env;
 use std::error::Error;
+use std::ops::ControlFlow;
 use std::process;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -333,6 +334,10 @@ impl Shell {
                 self.icons.forget(&path);
                 self.redraw();
             }
+            BackendEvent::CommandReply { id, error } => {
+                self.backend.command_reply(id, error);
+                return;
+            }
             BackendEvent::Disconnected => {
                 eprintln!("wayrun: the core disconnected");
                 process::exit(1);
@@ -350,7 +355,10 @@ impl Shell {
         match self.app.receive_results(payload, final_payload, now) {
             app::ResultUpdate::Ignored => return false,
             app::ResultUpdate::Applied => {}
-            app::ResultUpdate::Submit(launch) => self.launch_row(launch, now),
+            app::ResultUpdate::Submit(launch) => {
+                self.launch_row(launch, now);
+                return self.layer.is_some();
+            }
         }
         let font = &self.app.presentation.appearance.font;
         let scale = self.app.scale_factor();
@@ -422,7 +430,7 @@ impl Shell {
             ipc::Command::Toggle => {
                 if self.layer.is_some() {
                     self.dismiss(now);
-                } else {
+                } else if !self.exit {
                     self.open(now);
                 }
             }
@@ -491,10 +499,14 @@ impl Shell {
         TimeoutAction::ToDuration(Duration::from_millis(app::CARET_BLINK_MS))
     }
 
-    /// Whether the event loop should stop: set when the core dies or a
-    /// non-resident run dismisses.
-    pub fn is_done(&self) -> bool {
-        self.exit
+    /// A dismissed one-shot shell still pumps replies until its last command settles.
+    pub fn dispatch_wait(&mut self) -> ControlFlow<(), Option<Duration>> {
+        let wait = self.backend.command_wait(Instant::now());
+        if self.exit && wait.is_none() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(wait)
+        }
     }
 }
 

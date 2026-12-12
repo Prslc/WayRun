@@ -177,6 +177,17 @@ impl<T> RpcNotification<T> {
             params,
         }
     }
+
+    pub fn with_id(self, id: u64) -> RpcRequest<T> {
+        RpcRequest { id, message: self }
+    }
+}
+
+#[derive(Serialize)]
+pub struct RpcRequest<T> {
+    id: u64,
+    #[serde(flatten)]
+    message: RpcNotification<T>,
 }
 
 /// Search params. The shell borrows the text; the core owns it while dispatching.

@@ -12,6 +12,7 @@ const PARSE_ERROR: (i64, &str) = (-32700, "Parse error");
 const INVALID_REQUEST: (i64, &str) = (-32600, "Invalid Request");
 const METHOD_NOT_FOUND: (i64, &str) = (-32601, "Method not found");
 const INVALID_PARAMS: (i64, &str) = (-32602, "Invalid params");
+const COMMAND_FAILED: (i64, &str) = (-32000, "Command failed");
 
 async fn respond(tx: &mpsc::Sender<String>, id: Value, result: Result<Value, (i64, &str)>) {
     let payload = match result {
@@ -153,27 +154,35 @@ pub async fn handle(
             pending.spawn(async move {
                 // A plugin action goes to its host instead of the executor, so
                 // the sandbox that raised the row is the one that commits it.
-                match command {
+                let succeeded = match command {
                     Action::Plugin {
                         plugin,
                         action,
                         payload,
-                    } => {
-                        if let Err(error) =
-                            crate::plugin::run_command(&plugin, &action, payload.as_ref()).await
-                        {
+                    } => crate::plugin::run_command(&plugin, &action, payload.as_ref())
+                        .await
+                        .inspect_err(|error| {
                             eprintln!("wayrun-core: plugin {plugin} command {action}: {error:#}");
-                        }
-                    }
+                        })
+                        .is_ok(),
                     command => {
                         let execute = tokio::task::spawn_blocking(move || {
                             crate::system::executor::execute(&command)
                         });
-                        let _ = execute.await;
+                        let succeeded = matches!(execute.await, Ok(true));
+                        if !succeeded {
+                            eprintln!("wayrun-core: system command failed");
+                        }
+                        succeeded
                     }
-                }
+                };
                 if has_id {
-                    respond(&tx, id, Ok(Value::Null)).await;
+                    let result = if succeeded {
+                        Ok(Value::Null)
+                    } else {
+                        Err(COMMAND_FAILED)
+                    };
+                    respond(&tx, id, result).await;
                 }
             });
         }
@@ -550,9 +559,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_with_a_target_returns_null() {
+    async fn a_detached_launch_returns_null() {
         let msgs = run(
-            r#"{"jsonrpc":"2.0","method":"command","params":{"type":"open","uri":"file:///no/such"},"id":4}"#,
+            r#"{"jsonrpc":"2.0","method":"command","params":{"type":"run","cmd":"true"},"id":4}"#,
         )
         .await;
         let v: Value = serde_json::from_str(&msgs[0]).unwrap();
@@ -560,13 +569,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plugin_command_answers_null() {
+    async fn a_missing_plugin_returns_a_command_error() {
         let msgs = run(
             r#"{"jsonrpc":"2.0","method":"command","params":{"type":"plugin","plugin":"nope","action":"x"},"id":5}"#,
         )
         .await;
         let v: Value = serde_json::from_str(&msgs[0]).unwrap();
-        assert_eq!(v, json!({"jsonrpc": "2.0", "id": 5, "result": null}));
+        assert_eq!(v["id"], 5);
+        assert_eq!(v["error"]["code"], -32000);
+        assert!(v.get("result").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_builtin_replies_only_to_requests() {
+        let mut request = json!({"jsonrpc":"2.0","method":"command",
+            "params":{"type":"terminal","uri":"https://example.org"}});
+        assert!(run(&request.to_string()).await.is_empty());
+        request["id"] = json!("terminal");
+        let msgs = run(&request.to_string()).await;
+        assert_eq!(msgs.len(), 1);
+        let reply: Value = serde_json::from_str(&msgs[0]).unwrap();
+        assert_eq!(reply["id"], "terminal");
+        assert_eq!(reply["error"]["code"], -32000);
     }
 
     #[test]

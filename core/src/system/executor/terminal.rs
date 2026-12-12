@@ -7,39 +7,39 @@ use super::{program_on_path, spawn_argv};
 
 /// Open a terminal in a row's directory: the directory itself, or a file's
 /// parent. The emulator is `$TERMINAL` when set, else the first on `PATH`.
-pub fn open_terminal(uri: &str) {
+pub fn open_terminal(uri: &str) -> bool {
     let Some(path) = gio::File::for_uri(uri).path() else {
-        return;
+        return false;
     };
     let is_dir = path.is_dir();
     let Some(dir) = terminal_dir(&path, is_dir) else {
-        return;
+        return false;
     };
     let Some(mut argv) = terminal_command_from(env::var("TERMINAL").ok().as_deref()) else {
-        return;
+        return false;
     };
     if let Some(extra) = terminal_dir_arg(&argv, &dir) {
         argv.extend(extra);
     }
-    spawn_argv(&argv, Some(&dir));
+    spawn_argv(&argv, Some(&dir))
 }
 
 /// Run a command in a terminal: a PATH binary needs a tty to be usable (btop,
 /// htop, nvim), so it gets an interactive shell instead of a detached run.
-pub fn run_in_terminal(cmd: &str, keep_open: bool) {
-    spawn_terminal(cmd, None, keep_open);
+pub fn run_in_terminal(cmd: &str, keep_open: bool) -> bool {
+    spawn_terminal(cmd, None, keep_open)
 }
 
-pub fn run_in_terminal_in(cmd: &str, dir: Option<&Path>) {
-    spawn_terminal(cmd, dir, false);
+pub fn run_in_terminal_in(cmd: &str, dir: Option<&Path>) -> bool {
+    spawn_terminal(cmd, dir, false)
 }
 
-fn spawn_terminal(cmd: &str, dir: Option<&Path>, keep_open: bool) {
+fn spawn_terminal(cmd: &str, dir: Option<&Path>, keep_open: bool) -> bool {
     let Some(argv) = terminal_run_argv(env::var("TERMINAL").ok().as_deref(), cmd, dir, keep_open)
     else {
-        return;
+        return false;
     };
-    spawn_argv(&argv, dir);
+    spawn_argv(&argv, dir)
 }
 
 /// The terminal argv that runs `cmd`: the emulator, its command separator and

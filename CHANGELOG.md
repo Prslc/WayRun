@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The launcher hides immediately after queuing a launch. A non-resident
+  launcher waits up to six seconds for command replies before exiting.
+- JSON-RPC `command` requests report detected execution failures with error
+  `-32000`. Successful requests still return `null`.
 - A split preview now always uses the full `max_rows` body height: a short
   result list leaves the band below its rows blank and the preview pane gets
   the whole body, instead of the card growing down to fit the pane.

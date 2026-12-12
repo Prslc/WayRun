@@ -7,6 +7,7 @@ mod wayland;
 use std::env;
 use std::error::Error;
 use std::io::{self, IsTerminal};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process;
 use std::time::Instant;
@@ -273,8 +274,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         shell.open(Instant::now());
     }
 
-    while !shell.is_done() {
-        event_loop.dispatch(None, &mut shell)?;
+    while let ControlFlow::Continue(wait) = shell.dispatch_wait() {
+        event_loop.dispatch(wait, &mut shell)?;
     }
 
     Ok(())

@@ -17,6 +17,9 @@ const WHEEL_ROW_PX: f32 = geom::ROW_H;
 
 impl Shell {
     fn key(&mut self, event: &KeyEvent, now: Instant) {
+        if self.layer.is_none() {
+            return;
+        }
         let control = self.modifiers.ctrl;
         let selection = (self.app.caret, self.app.anchor);
         // Shift extends a selection instead of collapsing it, and opens the
@@ -329,6 +332,9 @@ impl PointerHandler for Shell {
         let mut redraw = false;
 
         for event in events {
+            if self.layer.is_none() {
+                return;
+            }
             let inside_card = {
                 let card = self
                     .app
