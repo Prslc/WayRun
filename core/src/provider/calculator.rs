@@ -19,9 +19,9 @@ impl Calculator {
         Self {
             meta: Meta {
                 id: "calculator".into(),
-                name: t!("plugin.calculator.name"),
+                name: t!("plugin.calculator.name").to_string(),
                 icon: "builtin:calculator".into(),
-                ready: t!("plugin.calculator.ready"),
+                ready: t!("plugin.calculator.ready").to_string(),
             },
         }
     }

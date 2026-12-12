@@ -23,9 +23,9 @@ impl PathLookup {
         Self {
             meta: Meta {
                 id: PLUGIN_ID.into(),
-                name: t!("plugin.path.name"),
+                name: t!("plugin.path.name").to_string(),
                 icon: "builtin:folder".into(),
-                ready: t!("plugin.path.ready"),
+                ready: t!("plugin.path.ready").to_string(),
             },
         }
     }

@@ -10,21 +10,21 @@ path = "src/lib.rs"
 
 [dependencies]
 wayrun-core = { path = "../core", default-features = false }
-cosmic-text = "0.15"
+cosmic-text = "0.19.0"
 # Non-PNG raster previews/icons (JPEG, WebP, GIF, BMP); PNG stays on tiny-skia.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "webp"] }
 # JPEG decodes at a reduced DCT scale and PNG row by row: a 4K preview must not
 # build the full RGB and RGBA buffers `image` or tiny-skia would.
 jpeg-decoder = "0.3"
-png = "0.17"
+png = "0.18.1"
 # The preview parser only; the default `html`/`getopts` features are not used.
 pulldown-cmark = { version = "0.13", default-features = false }
 libc = "0.2"
 # Icons are paths, never text: the default `text`/`system-fonts` features would
 # build and load a system font database for every `Options::default()`, which
 # maps tens of MB of font files the UI never draws with.
-resvg = { version = "0.45", default-features = false }
-rust-i18n = { version = "1.2.2", default-features = false }
+resvg = { version = "0.51.0", default-features = false }
+rust-i18n = { version = "4.2.4", default-features = false }
 serde = { version = "1", features = ["derive"] }
-tiny-skia = "0.11.4"
+tiny-skia = "0.12.0"
 toml = "1.1.2"

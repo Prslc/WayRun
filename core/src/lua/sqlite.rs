@@ -125,7 +125,6 @@ impl Snapshots {
         let mut statement = connection.prepare_cached(sql)?;
         let columns: Vec<String> = statement
             .column_names()
-            .iter()
             .map(|name| name.to_string())
             .collect();
         let mut rows = statement.query(rusqlite::params_from_iter(params))?;

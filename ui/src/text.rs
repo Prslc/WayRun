@@ -184,7 +184,7 @@ impl TextEngine {
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, metrics));
         // No constraints: a single line, whatever its width (long titles are
         // clipped by the caller).
-        buffer.set_size(&mut self.font_system, None, None);
+        buffer.set_size(None, None);
 
         let family = if style.mono {
             "monospace"
@@ -199,7 +199,7 @@ impl TextEngine {
             } else {
                 Style::Normal
             });
-        buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced, None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let mut width = 0.0_f32;

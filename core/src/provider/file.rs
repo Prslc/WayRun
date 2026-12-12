@@ -105,7 +105,7 @@ pub(super) fn file_actions(item: &ResultItem) -> Vec<ActionItem> {
     };
     let mut actions = vec![
         ActionItem {
-            title: t!("action.terminal"),
+            title: t!("action.terminal").to_string(),
             action: Some(Action::Terminal { uri: uri.clone() }),
             children: Vec::new(),
             icon: Some("builtin:terminal".to_string()),
@@ -114,7 +114,7 @@ pub(super) fn file_actions(item: &ResultItem) -> Vec<ActionItem> {
             default: false,
         },
         ActionItem {
-            title: t!("action.reveal"),
+            title: t!("action.reveal").to_string(),
             action: Some(Action::Reveal { uri: uri.clone() }),
             children: Vec::new(),
             icon: Some("builtin:reveal".to_string()),
@@ -123,7 +123,7 @@ pub(super) fn file_actions(item: &ResultItem) -> Vec<ActionItem> {
             default: false,
         },
         ActionItem {
-            title: t!("action.copy_path"),
+            title: t!("action.copy_path").to_string(),
             action: Some(Action::Copy {
                 text: path.to_string_lossy().into_owned(),
             }),
@@ -163,7 +163,7 @@ fn open_with_actions(uri: &str, handlers: Arc<[Handler]>) -> Vec<ActionItem> {
         })
         .collect();
     vec![ActionItem {
-        title: t!("action.open_with"),
+        title: t!("action.open_with").to_string(),
         action: None,
         children,
         icon: Some("builtin:app".to_string()),
@@ -176,20 +176,20 @@ fn open_with_actions(uri: &str, handlers: Arc<[Handler]>) -> Vec<ActionItem> {
 search_plugin!(
     FileSearch,
     "file-search",
-    t!("plugin.file.name"),
+    t!("plugin.file.name").to_string(),
     "builtin:file",
     true,
     false,
-    t!("plugin.file.ready")
+    t!("plugin.file.ready").to_string()
 );
 search_plugin!(
     PathSearch,
     "path-search",
-    t!("plugin.directory.name"),
+    t!("plugin.directory.name").to_string(),
     "builtin:folder",
     false,
     true,
-    t!("plugin.directory.ready")
+    t!("plugin.directory.ready").to_string()
 );
 
 /// One walked or stat'd path as a result row. GLib builds the URI, because raw

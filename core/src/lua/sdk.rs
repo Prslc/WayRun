@@ -114,7 +114,7 @@ pub(super) fn build(lua: &Lua, script: &str, shared: &Shared, log: Log) -> mlua:
     )?;
     sdk.set(
         "locale",
-        lua.create_function(|_, ()| Ok(rust_i18n::locale()))?,
+        lua.create_function(|_, ()| Ok(rust_i18n::locale().to_string()))?,
     )?;
     sdk.set(
         "desktop",

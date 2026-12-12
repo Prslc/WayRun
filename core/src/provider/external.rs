@@ -74,7 +74,7 @@ impl External {
             None => (
                 id.to_string(),
                 String::new(),
-                t!("plugin.external.ready", command = command),
+                t!("plugin.external.ready", command = command).to_string(),
             ),
         };
         // An unrenderable identity icon is a miss: a host names a file it ships

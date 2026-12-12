@@ -85,7 +85,7 @@ fn attach_actions(
         actions.insert(
             0,
             ActionItem {
-                title: t!("action.open"),
+                title: t!("action.open").to_string(),
                 action: Some(on_click.clone()),
                 children: Vec::new(),
                 icon: Some("builtin:open".to_string()),
@@ -158,7 +158,10 @@ mod tests {
             .collect();
         assert_eq!(
             titles,
-            [t!("action.open"), "Reveal in file manager".to_string()]
+            [
+                t!("action.open").to_string(),
+                "Reveal in file manager".to_string()
+            ]
         );
     }
 
@@ -224,7 +227,10 @@ mod tests {
         attach_actions(&mut row, &defaults, "todo", Vec::new());
 
         let titles: Vec<&str> = row.actions.iter().map(|a| a.title.as_str()).collect();
-        assert_eq!(titles, [t!("action.open"), "Mark done".to_string()]);
+        assert_eq!(
+            titles,
+            [t!("action.open").to_string(), "Mark done".to_string()]
+        );
         let marked = row.actions.iter().find(|a| a.default).unwrap();
         assert_eq!(marked.id.as_deref(), Some("done"));
         assert_eq!(marked.plugin.as_deref(), Some("todo"));
@@ -253,7 +259,10 @@ mod tests {
         attach_actions(&mut row, &defaults, "todo", Vec::new());
 
         let titles: Vec<&str> = row.actions.iter().map(|a| a.title.as_str()).collect();
-        assert_eq!(titles, [t!("action.open"), "Mark done".to_string()]);
+        assert_eq!(
+            titles,
+            [t!("action.open").to_string(), "Mark done".to_string()]
+        );
         assert!(
             row.actions
                 .iter()

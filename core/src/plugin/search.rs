@@ -53,7 +53,7 @@ async fn search(input: &str, emit: Option<super::Emit>) -> Vec<Produced> {
                 let default = defaults.get(&*meta.id).map(String::as_str);
                 Produced {
                     plugin: meta.id.to_string(),
-                    item: identity_card(meta, help_summary(usage, &meta.ready, default)),
+                    item: identity_card(meta, help_summary(&usage, &meta.ready, default)),
                 }
             })
             .collect();
@@ -227,15 +227,16 @@ fn fill_icons(meta_icon: &str, mut items: Vec<ResultItem>) -> Vec<ResultItem> {
 
 /// A plugin's `?` help line: how to reach it, what it does, and the action its
 /// `Enter` runs when the user has remembered one.
-fn help_summary(usage: String, ready: &str, default: Option<&str>) -> String {
+fn help_summary(usage: &str, ready: &str, default: Option<&str>) -> String {
     match default {
         Some(action) => t!(
             "help.line_default",
             usage = usage,
             ready = ready,
             action = action
-        ),
-        None => t!("help.line", usage = usage, ready = ready),
+        )
+        .to_string(),
+        None => t!("help.line", usage = usage, ready = ready).to_string(),
     }
 }
 
@@ -268,11 +269,11 @@ mod tests {
     #[test]
     fn the_help_line_names_a_remembered_default_action() {
         let usage = || "f <query>".to_string();
-        let plain = help_summary(usage(), "Search files by name or path", None);
+        let plain = help_summary(&usage(), "Search files by name or path", None);
         assert!(plain.contains("f <query>"));
         assert!(plain.contains("Search files by name or path"));
 
-        let marked = help_summary(usage(), "Search files by name or path", Some("terminal"));
+        let marked = help_summary(&usage(), "Search files by name or path", Some("terminal"));
         assert!(marked.contains("terminal"), "{marked}");
         assert!(marked.len() > plain.len());
     }
